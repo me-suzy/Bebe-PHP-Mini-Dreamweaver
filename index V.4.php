@@ -154,6 +154,84 @@ function create_pre_save_backup($full)
     return $backupPath;
 }
 
+function normalize_html_isolated_cr($source, &$count)
+{
+    $count = 0;
+    if (strpos($source, "\0") === false) {
+        return preg_replace('/\r(?!\n)/', "\n", $source, -1, $count);
+    }
+
+    // Handle wide encodings in place by replacing only the low byte of an aligned CR.
+    foreach (["\xFF\xFE\0\0" => [4, 0], "\0\0\xFE\xFF" => [4, 3],
+              "\xFF\xFE" => [2, 0], "\xFE\xFF" => [2, 1]] as $bom => [$width, $lowByte]) {
+        if (!str_starts_with($source, $bom)) continue;
+        $cr = substr_replace(str_repeat("\0", $width), "\r", $lowByte, 1);
+        $lf = substr_replace($cr, "\n", $lowByte, 1);
+        $end = strlen($source);
+        for ($offset = $width; $offset + $width <= $end; $offset += $width) {
+            if (substr($source, $offset, $width) === $cr && substr($source, $offset + $width, $width) !== $lf) {
+                $source[$offset + $lowByte] = "\n";
+                $count++;
+            }
+        }
+        return $source;
+    }
+
+    // The encoding cannot be identified safely from these bytes.
+    return null;
+}
+
+function html_line_ending_files($directory, $relative, array &$errors)
+{
+    $entries = @scandir($directory);
+    if ($entries === false) {
+        $errors[] = ['file' => $relative, 'error' => 'Directorul nu poate fi citit.'];
+        return;
+    }
+
+    foreach ($entries as $name) {
+        if ($name === '.' || $name === '..' || $name === '.mini-dreamweaver-backups') continue;
+        $path = $directory . DIRECTORY_SEPARATOR . $name;
+        $file = $relative . '/' . $name;
+        if (is_link($path)) continue;
+        $resolved = realpath($path);
+        if ($resolved === false || $resolved !== $path) continue;
+
+        if (is_dir($path)) {
+            yield from html_line_ending_files($path, $file, $errors);
+        } elseif (preg_match('/\.html?$/i', $name) && is_file($path)) {
+            yield $file => $path;
+        }
+    }
+}
+
+function repair_html_isolated_cr($path)
+{
+    $handle = @fopen($path, 'r+b');
+    if ($handle === false) return ['error' => 'Fișierul nu poate fi deschis pentru scriere.'];
+
+    try {
+        if (!flock($handle, LOCK_EX)) return ['error' => 'Fișierul nu poate fi blocat pentru scriere.'];
+        $source = stream_get_contents($handle);
+        if ($source === false) return ['error' => 'Fișierul nu poate fi citit.'];
+        $updated = normalize_html_isolated_cr($source, $count);
+        if ($updated === null) return ['error' => 'Codificarea fișierului nu poate fi identificată.'];
+        if (!$count) return ['count' => 0];
+
+        if (!create_pre_save_backup($path)) return ['error' => 'Nu s-a putut crea copia de siguranță.'];
+        if (rewind($handle) && @fwrite($handle, $updated) === strlen($updated) && @fflush($handle)) {
+            return ['count' => $count];
+        }
+
+        $restored = rewind($handle) && @fwrite($handle, $source) === strlen($source) && @fflush($handle);
+        return ['error' => $restored
+            ? 'Scrierea a eșuat. Conținutul anterior a fost restaurat.'
+            : 'Scrierea a eșuat. Conținutul anterior este în copia de siguranță.'];
+    } finally {
+        fclose($handle);
+    }
+}
+
 /**
  * Data „On Luna zi, an” de sub <h1 class="den_articol"> pentru fiecare articol din $dir
  * (ro/ sau en/). Paginile de categorii/index nu au <h1 den_articol>, deci sunt ignorate.
@@ -285,6 +363,20 @@ function date_duble_article_date($html)
 {
     if (!preg_match('~<h1\b[^>]*\sclass\s*=\s*["\'][^"\']*\bden_articol\b~i', $html, $heading, PREG_OFFSET_CAPTURE)) return null;
     return date_duble_read_date($html, $heading[0][1]);
+}
+
+// Rutele publice ale paginilor principale indică fișierele index.html locale.
+function site_page_identity_path($path)
+{
+    if ($path === '' || $path === '/') return '/index.html';
+    if ($path === '/en' || $path === '/en/') return '/en/index.html';
+    return $path;
+}
+
+function site_public_page_url($lang, $filename)
+{
+    $prefix = $lang === 'en' ? '/en/' : '/';
+    return 'https://neculaifantanaru.com' . $prefix . (strcasecmp($filename, 'index.html') === 0 ? '' : $filename);
 }
 
 function date_duble_local_filename($href, $lang)
@@ -1347,13 +1439,35 @@ if (isset($_GET['action'])) {
         exit;
     }
 
-    if ($action === 'generateRSS') {
+    if ($action === 'generateRSSStatus' || $action === 'generateRSS') {
+        $job = (string) ($_GET['job'] ?? $_POST['job'] ?? '');
+        $stateFile = preg_match('/^[a-f0-9]{32}$/D', $job)
+            ? sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'html-editor-rss-' . $job . '.json'
+            : null;
+        if ($action === 'generateRSSStatus') {
+            header('Cache-Control: no-store');
+            $state = $stateFile ? @file_get_contents($stateFile) : false;
+            echo json_encode(['progress' => $state === false ? null : json_decode($state, true)]);
+            exit;
+        }
         @set_time_limit(600); ini_set('display_errors', '0');
         $dir = 'E:/Carte/BB/17 - Site Leadership/alte/Ionel Balauta/Aryeht/Task 1 - Traduce tot site-ul/Doar Google Web/Andreea/Meditatii/Sedinta 13';
         // EN și RO pornesc în paralel (fiecare ~2 s singur); apoi verific că fișierele din Principal 2022 chiar au fost rescrise.
         $python = 'C:/Users/necul/AppData/Local/Programs/Python/Python312/python.exe';
         $targets = ['EN' => 'E:/Carte/BB/17 - Site Leadership/Principal 2022/en/rss.xml', 'RO' => 'E:/Carte/BB/17 - Site Leadership/Principal 2022/ro/rss.xml'];
         $started = microtime(true);
+        if ($stateFile) {
+            register_shutdown_function(static function () use ($stateFile) { @unlink($stateFile); });
+        }
+        $reportProgress = static function ($phase, $ready, $generationSeconds = null) use ($stateFile) {
+            if ($stateFile) {
+                @file_put_contents($stateFile, json_encode([
+                    'phase' => $phase, 'ready' => $ready, 'generationSeconds' => $generationSeconds
+                ]), LOCK_EX);
+            }
+        };
+        $ready = [];
+        $reportProgress('generate', $ready);
         $before = [];
         $jobs = [];
         foreach ($targets as $lang => $target) {
@@ -1377,6 +1491,10 @@ if (isset($_GET['action'])) {
                 $job['code'] = $status['exitcode'];
                 fclose($job['out']);
                 proc_close($job['proc']);
+                if ($job['code'] === 0) {
+                    $ready[] = $lang;
+                    $reportProgress('generate', $ready);
+                }
             }
             unset($job);
             if (!$running) break;
@@ -1401,6 +1519,8 @@ if (isset($_GET['action'])) {
         }
         // Apoi urcă ambele fluxuri pe FTP: ro -> /public_html/rss.xml, en -> /public_html/en/rss.xml (verificat)
         $ftpStart = microtime(true);
+        $generationSeconds = $ftpStart - $started;
+        $reportProgress('publish', array_keys($targets), $generationSeconds);
         $ftpErr = tempnam(sys_get_temp_dir(), 'rssftp');
         $ftpProc = proc_open([$python, '-X', 'utf8', __DIR__ . '/publica_rss_ftp.py'], [0=>['pipe','r'],1=>['pipe','w'],2=>['file',$ftpErr,'a']], $ftpPipes, __DIR__, null, ['bypass_shell'=>true]);
         $ftp = null;
@@ -1419,7 +1539,7 @@ if (isset($_GET['action'])) {
             foreach ($ftp['uploads'] as $u) {
                 $lines[] = '   ' . strtoupper($u['lang']) . ' → ' . $u['remote'] . ' (' . number_format($u['size'] / 1024, 0) . ' KB)';
             }
-            echo json_encode(['ok'=>true,'log'=>"RSS a fost generat în RO și în EN în " . round(microtime(true) - $started, 1) . " s.\n" . implode("\n", $lines)], JSON_UNESCAPED_UNICODE); exit;
+            echo json_encode(['ok'=>true,'generationSeconds'=>$generationSeconds,'publishSeconds'=>microtime(true) - $ftpStart,'log'=>"RSS a fost generat în RO și în EN în " . round(microtime(true) - $started, 1) . " s.\n" . implode("\n", $lines)], JSON_UNESCAPED_UNICODE); exit;
         }
         echo json_encode(['ok'=>false,'error'=>"RSS a fost generat local, dar urcarea pe FTP a eșuat: " . ($ftp['error'] ?? 'eroare necunoscută') . "\n" . implode("\n", $lines)], JSON_UNESCAPED_UNICODE); exit;
     }
@@ -1451,6 +1571,59 @@ if (isset($_GET['action'])) {
         echo json_encode(['ok' => true]);
         exit;
     }
+    if ($action === 'scanHtmlLineEndings' || $action === 'repairHtmlLineEndings') {
+        $repair = $action === 'repairHtmlLineEndings';
+        $requested = [];
+        if ($repair) {
+            if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST') {
+                http_response_code(405);
+                header('Allow: POST');
+                echo json_encode(['ok' => false, 'error' => 'Repararea necesită o cerere POST.']);
+                exit;
+            }
+            $files = json_decode((string) ($_POST['files'] ?? ''), true);
+            if (!is_array($files) || !$files || count(array_filter($files, 'is_string')) !== count($files)) {
+                http_response_code(400);
+                echo json_encode(['ok' => false, 'error' => 'Lista de fișiere este invalidă.']);
+                exit;
+            }
+            $requested = array_fill_keys($files, true);
+        }
+
+        $results = [];
+        $errors = [];
+        foreach (['ro', 'en'] as $lang) {
+            $directory = realpath(resolve_path('Principal/' . $lang, $ROOT));
+            if ($directory === false) {
+                $errors[] = ['file' => $lang, 'error' => 'Directorul nu a fost găsit.'];
+                continue;
+            }
+            foreach (html_line_ending_files($directory, $lang, $errors) as $file => $path) {
+                if ($repair) {
+                    if (!isset($requested[$file])) continue;
+                    unset($requested[$file]);
+                    $results[$file] = repair_html_isolated_cr($path);
+                    continue;
+                }
+
+                $source = @file_get_contents($path);
+                if ($source === false) {
+                    $errors[] = ['file' => $file, 'error' => 'Fișierul nu poate fi citit.'];
+                } elseif (normalize_html_isolated_cr($source, $count) === null) {
+                    $errors[] = ['file' => $file, 'error' => 'Codificarea fișierului nu poate fi identificată.'];
+                } elseif ($count) {
+                    $results[$file] = ['count' => $count];
+                }
+            }
+        }
+        foreach ($requested as $file => $_) {
+            $results[$file] = ['error' => 'Fișierul nu mai este disponibil în folderele verificate.'];
+        }
+        echo json_encode(['ok' => true, 'files' => $results, 'errors' => $errors],
+            JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
+        exit;
+    }
+
     // Repara canonicalul si steagul unei limbi intr-un articol din Principal/ro sau /en.
     if ($action === 'repairArticleIdentity' && $_SERVER['REQUEST_METHOD'] === 'POST') {
         $relative = trim((string) ($_POST['file'] ?? ''));
@@ -1480,13 +1653,15 @@ if (isset($_GET['action'])) {
             ? preg_match('/\bhref\s*=\s*["\']([^"\']+)["\']/i', $sourceTag[0], $sourceHref) : 0;
         if ($sourceCanonical && !empty($sourceHref[1])) {
             $sourceParts = @parse_url(html_entity_decode($sourceHref[1], ENT_QUOTES, 'UTF-8'));
-            $sourceName = basename(rawurldecode($sourceParts['path'] ?? ''));
-            if ($sourceName !== '' && strcasecmp($sourceName, $fileName) !== 0) {
+            $sourcePath = rawurldecode($sourceParts['path'] ?? '');
+            $sourceName = basename($sourcePath);
+            if (strcasecmp($fileName, 'index.html') !== 0 && site_page_identity_path($sourcePath) === $sourcePath
+                && $sourceName !== '' && strcasecmp($sourceName, $fileName) !== 0) {
                 $updated = str_ireplace($sourceName, $fileName, $updated);
             }
         }
         $updated = preg_replace('/\.html(?:\.html)+/i', '.html', $updated);
-        $canonicalUrl = 'https://neculaifantanaru.com/' . ($lang === 'en' ? 'en/' : '') . $fileName;
+        $canonicalUrl = site_public_page_url($lang, $fileName);
         $canonicalCount = 0;
         $canonicalHrefCount = 0;
         $updated = preg_replace_callback('/<link\b(?=[^>]*\brel\s*=\s*["\'][^"\']*\bcanonical\b[^"\']*["\'])[^>]*>/i',
@@ -1510,7 +1685,7 @@ if (isset($_GET['action'])) {
                 $body = preg_replace_callback('/<a\b[^>]*>[\s\S]*?<\/a\s*>/i',
                     function ($a) use ($flagLang, $flagTarget, &$flagLinks) {
                         if (!preg_match('/<img\b[^>]*\bsrc\s*=\s*["\'][^"\']*flag_lang_' . preg_quote($flagLang, '/') . '\.[^"\']*["\'][^>]*>/i', $a[0])) return $a[0];
-                        $targetUrl = 'https://neculaifantanaru.com/' . ($flagLang === 'en' ? 'en/' : '') . $flagTarget;
+                        $targetUrl = site_public_page_url($flagLang, $flagTarget);
                         return preg_replace_callback('/(\bhref\s*=\s*)(["\'])(.*?)\2/i',
                             function ($h) use ($targetUrl, &$flagLinks) {
                                 $flagLinks++;
@@ -1555,7 +1730,10 @@ if (isset($_GET['action'])) {
         $hostExpected = 'neculaifantanaru.com';
         $hasCounterpart = false;
         $flagName = 'flag_lang_' . $lang . '.';
-        foreach ((array) glob(resolve_path('Principal/' . $other, $ROOT) . '/*.html') as $candidate) {
+        $otherDir = resolve_path('Principal/' . $other, $ROOT);
+        $candidates = strcasecmp($name, 'index.html') === 0
+            ? [$otherDir . '/index.html'] : (glob($otherDir . '/*.html') ?: []);
+        foreach ($candidates as $candidate) {
             $html = @file_get_contents($candidate);
             if ($html === false || !preg_match('/<!--\s*FLAGS_1\s*-->([\s\S]*?)<!--\s*FLAGS\s*-->/i', $html, $section)) continue;
             if (!preg_match_all('/<a\b([^>]*)>[\s\S]*?<img\b([^>]*)>/i', $section[1], $links, PREG_SET_ORDER)) continue;
@@ -1564,7 +1742,7 @@ if (isset($_GET['action'])) {
                     || !preg_match('/\bhref\s*=\s*["\']([^"\']+)["\']/i', $link[1], $href)) continue;
                 $parts = @parse_url(html_entity_decode($href[1], ENT_QUOTES, 'UTF-8'));
                 $host = strtolower($parts['host'] ?? '');
-                $path = rawurldecode($parts['path'] ?? '');
+                $path = site_page_identity_path(rawurldecode($parts['path'] ?? ''));
                 if (in_array($host, [$hostExpected, 'www.' . $hostExpected], true) && $path === $expectedPath) {
                     $hasCounterpart = true;
                     break 2;
@@ -1593,8 +1771,8 @@ if (isset($_GET['action'])) {
                     $parts = @parse_url(html_entity_decode($href[1], ENT_QUOTES, 'UTF-8'));
                     $host = strtolower($parts['host'] ?? '');
                     if ($host === 'www.' . $hostExpected) $host = $hostExpected;
-                    $path = rawurldecode($parts['path'] ?? '');
-                    if ($host === $hostExpected && $path !== '') $targets[$targetLang][$path] = true;
+                    $path = site_page_identity_path(rawurldecode($parts['path'] ?? ''));
+                    if ($host === $hostExpected) $targets[$targetLang][$path] = true;
                 }
             }
         }
@@ -1612,7 +1790,7 @@ if (isset($_GET['action'])) {
                 $canonicalParts = $canonicalHref !== '' ? @parse_url(html_entity_decode($canonicalHref, ENT_QUOTES, 'UTF-8')) : [];
                 $canonicalHost = strtolower($canonicalParts['host'] ?? '');
                 if ($canonicalHost === 'www.' . $hostExpected) $canonicalHost = $hostExpected;
-                $canonicalOk = $canonicalHost === $hostExpected && rawurldecode($canonicalParts['path'] ?? '') === $expectedPath;
+                $canonicalOk = $canonicalHost === $hostExpected && site_page_identity_path(rawurldecode($canonicalParts['path'] ?? '')) === $expectedPath;
                 $selfFlagOk = false;
                 if (preg_match('/<!--\s*FLAGS_1\s*-->([\s\S]*?)<!--\s*FLAGS\s*-->/i', $html, $section)
                     && preg_match_all('/<a\b([^>]*)>([\s\S]*?)<\/a\s*>/i', $section[1], $anchors, PREG_SET_ORDER)) {
@@ -1623,7 +1801,7 @@ if (isset($_GET['action'])) {
                         $parts = @parse_url(html_entity_decode($href[1], ENT_QUOTES, 'UTF-8'));
                         $host = strtolower($parts['host'] ?? '');
                         if ($host === 'www.' . $hostExpected) $host = $hostExpected;
-                        if ($host === $hostExpected && rawurldecode($parts['path'] ?? '') === $expectedPath) { $selfFlagOk = true; break; }
+                        if ($host === $hostExpected && site_page_identity_path(rawurldecode($parts['path'] ?? '')) === $expectedPath) { $selfFlagOk = true; break; }
                     }
                 }
                 if ($canonicalOk && $selfFlagOk) continue;
@@ -3363,11 +3541,123 @@ if (isset($_GET['action'])) {
             background: #ef4444;
             color: #fff
         }
+        .rss-progress {
+            padding: 0 18px 18px;
+            color: #d1d5db;
+            font: 13px/1.4 system-ui, sans-serif;
+        }
+
+        .rss-progress progress {
+            display: block;
+            width: 100%;
+            height: 12px;
+            accent-color: #84cc16;
+        }
+
+        .rss-progress-details {
+            display: flex;
+            flex-wrap: wrap;
+            justify-content: space-between;
+            gap: 6px 14px;
+            margin-top: 8px;
+        }
+
+        .rss-remaining { color: #bef264; }
+        .rss-elapsed { color: #cbd5e1; }
+
+        #roEnCheckLoader {
+            position: fixed;
+            right: 16px;
+            bottom: 42px;
+            z-index: 99989;
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            max-width: calc(100vw - 32px);
+            padding: 10px 14px;
+            border: 1px solid #536480;
+            border-radius: 8px;
+            background: #202532;
+            color: #f1f5f9;
+            box-shadow: 0 4px 18px #0006;
+            font: 600 14px/1.4 system-ui, sans-serif;
+            pointer-events: none;
+        }
+
+        #roEnCheckLoader[hidden] { display: none; }
+
+        .ro-en-check-spinner {
+            flex: none;
+            width: 16px;
+            height: 16px;
+            border: 2px solid #536480;
+            border-top-color: #93c5fd;
+            border-radius: 50%;
+            animation: ro-en-check-spin .8s linear infinite;
+        }
+
+        @keyframes ro-en-check-spin {
+            to { transform: rotate(360deg); }
+        }
+
+        #htmlLineEndingDialog {
+            box-sizing: border-box;
+            width: min(780px, calc(100vw - 32px));
+            max-height: calc(100vh - 32px);
+            padding: 20px 24px;
+            border: 1px solid #536480;
+            border-radius: 12px;
+            background: #202532;
+            color: #f1f5f9;
+            box-shadow: 0 20px 60px #0009;
+        }
+        #htmlLineEndingDialog::backdrop { background: #0009; }
+        #htmlLineEndingDialog h2 { margin: 0 0 10px; font-size: 19px; }
+        #htmlLineEndingDialog ul {
+            max-height: min(48vh, 440px);
+            overflow: auto;
+            margin: 12px 0;
+            padding: 8px 12px;
+            border: 1px solid #374151;
+            border-radius: 8px;
+            list-style: none;
+        }
+        #htmlLineEndingDialog li {
+            display: grid;
+            grid-template-columns: minmax(0, 1fr) minmax(94px, 30%);
+            gap: 12px;
+            padding: 6px 0;
+            overflow-wrap: anywhere;
+        }
+        #htmlLineEndingDialog li + li { border-top: 1px solid #374151; }
+        #htmlLineEndingDialog li span:last-child { color: #cbd5e1; }
+        #htmlLineEndingDialog li[data-status="fixed"] span:last-child { color: #86efac; }
+        #htmlLineEndingDialog li[data-status="error"] span:last-child { color: #fca5a5; }
+        #htmlLineEndingDialog form { display: flex; justify-content: flex-end; gap: 10px; }
+        #htmlLineEndingRepair { background: #166534; color: #fff; font-weight: 700; }
+        #htmlLineEndingDialog button:disabled { opacity: .55; cursor: wait; }
+
+        @media (prefers-reduced-motion: reduce) {
+            .ro-en-check-spinner { animation: none; }
+        }
     </style>
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
 </head>
 
 <body>
+    <div id="roEnCheckLoader" role="status" aria-atomic="true" hidden>
+        <span class="ro-en-check-spinner" aria-hidden="true"></span>
+        <span id="roEnCheckLoaderMessage"></span>
+    </div>
+    <dialog id="htmlLineEndingDialog" aria-labelledby="htmlLineEndingTitle">
+        <h2 id="htmlLineEndingTitle">Sfârșituri de linie în fișierele HTML</h2>
+        <p id="htmlLineEndingSummary" role="status"></p>
+        <ul id="htmlLineEndingList" aria-label="Fișiere verificate"></ul>
+        <form method="dialog">
+            <button id="htmlLineEndingClose" type="submit" autofocus>Închide</button>
+            <button id="htmlLineEndingRepair" type="button">REPARĂ</button>
+        </form>
+    </dialog>
     <!-- Save Confirm Dialog -->
     <div id="saveConfirmOverlay"
         style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:10000;align-items:center;justify-content:center"
@@ -6995,22 +7285,36 @@ if (isset($_GET['action'])) {
             appendCheckLog(lines);
         }
 
+        function sitePageIdentityPath(path) {
+            if (path === '' || path === '/') return '/index.html';
+            if (path === '/en' || path === '/en/') return '/en/index.html';
+            return path;
+        }
+
+        function sitePublicPageUrl(lang, filename) {
+            const prefix = lang === 'en' ? '/en/' : '/';
+            return 'https://neculaifantanaru.com' + prefix + (filename.toLowerCase() === 'index.html' ? '' : filename);
+        }
+
         function repairCopiedArticleIdentity(source, filePath) {
             const site = /\/Principal\/(ro|en)\/([^/]+\.html?)$/i.exec(String(filePath || '').replace(/\\/g, '/'));
             if (!site) return { html: source, changed: false, message: '' };
             const lang = site[1].toLowerCase();
             const fileName = site[2];
-            const selfUrl = 'https://neculaifantanaru.com/' + (lang === 'en' ? 'en/' : '') + fileName;
+            const selfUrl = sitePublicPageUrl(lang, fileName);
             let html = String(source || '');
             const link = html.match(/<link\b[^>]*\brel\s*=\s*["']canonical["'][^>]*>/i);
             const hrefMatch = link && link[0].match(/\bhref\s*=\s*["']([^"']+)["']/i);
             let oldName = '';
             if (hrefMatch) {
-                try { oldName = decodeURIComponent(new URL(hrefMatch[1], 'https://neculaifantanaru.com').pathname.split('/').pop() || ''); }
+                try {
+                    const oldPath = new URL(hrefMatch[1], 'https://neculaifantanaru.com').pathname;
+                    if (oldPath === sitePageIdentityPath(oldPath)) oldName = decodeURIComponent(oldPath.split('/').pop() || '');
+                }
                 catch (_) { oldName = hrefMatch[1].split(/[?#]/)[0].split('/').pop() || ''; }
             }
             let replacedSlug = false;
-            if (oldName && oldName.toLowerCase() !== fileName.toLowerCase()) {
+            if (fileName.toLowerCase() !== 'index.html' && oldName && oldName.toLowerCase() !== fileName.toLowerCase()) {
                 const escaped = oldName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
                 const re = new RegExp(escaped, 'gi');
                 replacedSlug = re.test(html);
@@ -7810,7 +8114,12 @@ if (isset($_GET['action'])) {
         function readPendingRoTranslations() {
             try {
                 const value = JSON.parse(localStorage.getItem(PENDING_RO_TRANSLATIONS_KEY) || '{}');
-                return value && typeof value === 'object' && !Array.isArray(value) ? value : {};
+                if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
+                if (Object.prototype.hasOwnProperty.call(value, 'ro/index.html')) {
+                    delete value['ro/index.html'];
+                    writePendingRoTranslations(value);
+                }
+                return value;
             } catch (_) { return {}; }
         }
         function writePendingRoTranslations(value) {
@@ -7820,7 +8129,7 @@ if (isset($_GET['action'])) {
             const pending = readPendingRoTranslations();
             for (const value of files || []) {
                 const file = String(value).replace(/\\/g, '/').toLowerCase();
-                if (!file.startsWith('ro/')) continue;
+                if (!file.startsWith('ro/') || file === 'ro/index.html') continue;
                 if (!pending[file]) pending[file] = { file, detectedAt: detectedAt || Date.now(), reminderShownAt: 0 };
             }
             writePendingRoTranslations(pending);
@@ -7954,10 +8263,121 @@ if (isset($_GET['action'])) {
             });
         }
 
+        const roEnCheckMessages = new Map();
+
+        function beginRoEnCheck(message) {
+            const token = Symbol();
+            const loader = document.getElementById('roEnCheckLoader');
+            const label = document.getElementById('roEnCheckLoaderMessage');
+            const update = () => {
+                const active = Array.from(roEnCheckMessages.values());
+                loader.hidden = !active.length;
+                label.textContent = active[active.length - 1] || '';
+            };
+            roEnCheckMessages.set(token, message);
+            update();
+            return () => {
+                roEnCheckMessages.delete(token);
+                update();
+            };
+        }
+
+        async function runHtmlLineEndingCheck() {
+            const finishLoading = beginRoEnCheck('Verific sfârșiturile de linie în fișierele RO și EN…');
+            let scan;
+            try {
+                const response = await fetch('?action=scanHtmlLineEndings', { cache: 'no-store' });
+                scan = await response.json();
+                if (!response.ok || !scan.ok) throw new Error(scan.error || 'Scanarea a eșuat.');
+            } catch (error) {
+                toast('Verificarea fișierelor HTML a eșuat. ' + error.message);
+                return;
+            } finally {
+                finishLoading();
+            }
+
+            const files = Object.entries(scan.files);
+            if (!files.length && !scan.errors.length) return;
+
+            const dialog = document.getElementById('htmlLineEndingDialog');
+            const summary = document.getElementById('htmlLineEndingSummary');
+            const list = document.getElementById('htmlLineEndingList');
+            const repair = document.getElementById('htmlLineEndingRepair');
+            const close = document.getElementById('htmlLineEndingClose');
+            const rows = new Map();
+            const addRow = (file, message, status) => {
+                const row = document.createElement('li');
+                const name = document.createElement('span');
+                const detail = document.createElement('span');
+                name.textContent = file;
+                detail.textContent = message;
+                row.dataset.status = status;
+                row.append(name, detail);
+                list.append(row);
+                return row;
+            };
+
+            list.replaceChildren();
+            for (const [file, info] of files) {
+                rows.set(file, addRow(file, info.count + ' × CR izolat', 'pending'));
+            }
+            for (const issue of scan.errors) addRow(issue.file, issue.error, 'error');
+
+            summary.textContent = 'Fișiere cu probleme: ' + files.length + '. '
+                + (scan.errors.length ? 'Erori la scanare: ' + scan.errors.length + '. ' : '')
+                + (files.length ? 'REPARĂ corectează toate fișierele din listă și creează copii de siguranță.' : '');
+            const pending = new Set(files.map(([file]) => file));
+            let busy = false;
+            let repaired = 0;
+            let alreadyClean = 0;
+            repair.hidden = !pending.size;
+            dialog.oncancel = event => { if (busy) event.preventDefault(); };
+            repair.onclick = async () => {
+                if (busy || !pending.size) return;
+                busy = true;
+                repair.disabled = close.disabled = true;
+                summary.textContent = 'Se repară ' + pending.size + ' fișiere…';
+                try {
+                    const body = new URLSearchParams({ files: JSON.stringify([...pending]) });
+                    const response = await fetch('?action=repairHtmlLineEndings', { method: 'POST', body });
+                    const result = await response.json();
+                    if (!response.ok || !result.ok) throw new Error(result.error || 'Repararea a eșuat.');
+                    for (const file of pending) {
+                        const info = result.files[file] || { error: 'Rezultatul lipsește. Poți reîncerca.' };
+                        const row = rows.get(file);
+                        if (info.error) {
+                            row.dataset.status = 'error';
+                            row.lastElementChild.textContent = info.error;
+                            continue;
+                        }
+                        if (info.count) repaired++;
+                        else alreadyClean++;
+                        row.dataset.status = 'fixed';
+                        row.lastElementChild.textContent = info.count ? 'Reparat' : 'Deja corect';
+                        pending.delete(file);
+                    }
+                    summary.textContent = 'Fișiere reparate: ' + repaired + '. '
+                        + (alreadyClean ? 'Deja corecte: ' + alreadyClean + '. ' : '')
+                        + (pending.size ? 'Erori la reparare: ' + pending.size + '. Poți reîncerca. ' : '')
+                        + (scan.errors.length ? 'Erori la scanare: ' + scan.errors.length + '.' : '');
+                    repair.hidden = !pending.size;
+                } catch (error) {
+                    summary.textContent = 'Repararea nu a putut fi confirmată. ' + error.message + ' Poți reîncerca.';
+                } finally {
+                    busy = false;
+                    repair.disabled = close.disabled = false;
+                    (repair.hidden ? close : repair).focus();
+                }
+            };
+            dialog.showModal();
+        }
+
         async function runStartupArticleWorkflow() {
             let scanResult = { count: 0, files: [] };
+            const finishLoading = beginRoEnCheck('Verific paginile RO și EN…');
             try { scanResult = await scanAndRepairNewArticleIdentities(); }
             catch (error) { console.error('Verificarea initiala a identitatii articolelor a esuat:', error); }
+            finally { finishLoading(); }
             if (scanResult.count) registerPendingRoTranslations(scanResult.files);
             if (scanResult.count) await showNewArticleIdentityNotice(scanResult.files);
             const now = Date.now();
@@ -7989,13 +8409,17 @@ if (isset($_GET['action'])) {
             const file = site[2];
             const doc = new DOMParser().parseFromString(source, 'text/html');
             const language = site[1].toLowerCase();
-            const expected = 'https://neculaifantanaru.com/' + (language === 'en' ? 'en/' : '') + file;
+            const expected = sitePublicPageUrl(language, file);
             const issues = [];
             const inspect = (label, value) => {
                 try {
                     const url = new URL(value, expected);
                     const target = decodeURIComponent(url.pathname.split('/').pop());
-                    if (url.pathname.toLowerCase() !== new URL(expected).pathname.toLowerCase()) issues.push({ label, value: url.href, target, expected });
+                    const expectedPath = sitePageIdentityPath(new URL(expected).pathname.toLowerCase());
+                    if (!/^(www\.)?neculaifantanaru\.com$/i.test(url.hostname)
+                        || sitePageIdentityPath(url.pathname.toLowerCase()) !== expectedPath) {
+                        issues.push({ label, value: url.href, target, expected });
+                    }
                 } catch (_) { issues.push({ label, value, target: '', expected }); }
             };
             for (const canonical of doc.querySelectorAll('link[rel~="canonical"]')) inspect('Canonical', canonical.getAttribute('href') || '');
@@ -8005,7 +8429,7 @@ if (isset($_GET['action'])) {
         function canonicalLocalPath(filePath, canonicalUrl) {
             const url = new URL(canonicalUrl);
             if (!/^(www\.)?neculaifantanaru\.com$/i.test(url.hostname)) return null;
-            const match = url.pathname.match(/^\/(en\/)?([^/]+\.html?)$/i);
+            const match = sitePageIdentityPath(url.pathname).match(/^\/(en\/)?([^/]+\.html?)$/i);
             if (!match) return null;
             const file = decodeURIComponent(match[2]);
             if (!/^[\w.-]+\.html?$/i.test(file)) return null;
@@ -12299,16 +12723,103 @@ if (isset($_GET['action'])) {
         }
         let categoryPairSyncPromise = null;
         let rssGenerating = false;
+        const RSS_TIMING_KEY = 'htmlEditorRssTimingV1';
+
+        function rssDuration(seconds) {
+            const total = Math.max(0, Math.ceil(seconds));
+            return total < 60 ? total + ' s' : Math.floor(total / 60) + ' min ' + (total % 60) + ' s';
+        }
+
+        function showRssProgress(dialog) {
+            const panel = document.createElement('div');
+            panel.className = 'rss-progress';
+            panel.innerHTML = '<progress max="3" aria-label="Etape finalizate RSS"></progress>' +
+                '<div class="rss-progress-details"><span class="rss-remaining"></span>' +
+                '<span class="rss-elapsed"></span></div>';
+            dialog.querySelector('.ec-body').after(panel);
+            return panel;
+        }
+
         async function generateRssFeeds(button) {
             if (rssGenerating) return;
             rssGenerating = true;
             button.disabled = true;
-            showEmailConsole('RSS — se generează…', 'Generez fluxurile EN și RO în Principal 2022…', '#facc15');
+            const dialog = showEmailConsole('RSS — se generează…', 'Generez fluxurile EN și RO în Principal 2022…', '#facc15');
+            const panel = showRssProgress(dialog);
+            const bar = panel.querySelector('progress');
+            const remaining = panel.querySelector('.rss-remaining');
+            const elapsed = panel.querySelector('.rss-elapsed');
+            const job = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
+            const started = performance.now();
+            let timings = {};
+            try { timings = JSON.parse(localStorage.getItem(RSS_TIMING_KEY) || '{}') || {}; } catch (_) { }
+            const generationEstimate = Number(timings.generation) > 0 ? Number(timings.generation) : 8;
+            const publishEstimate = Number(timings.publish) > 0 ? Number(timings.publish) : 12;
+            let state = null;
+            let reading = false;
+            let finished = false;
+            const renderProgress = () => {
+                const seconds = (performance.now() - started) / 1000;
+                const publishing = state?.phase === 'publish';
+                const ready = state?.ready || [];
+                const eta = publishing
+                    ? publishEstimate - Math.max(0, seconds - state.generationSeconds)
+                    : generationEstimate - seconds + publishEstimate;
+                if (!publishing && seconds > generationEstimate) {
+                    remaining.textContent = 'Generarea durează peste estimare. Publicarea va dura aproximativ ' + rssDuration(publishEstimate) + '.';
+                } else {
+                    remaining.textContent = eta > 0 ? 'Timp rămas estimat: ~' + rssDuration(eta)
+                        : 'Estimarea a fost depășită. Publicarea continuă.';
+                }
+                elapsed.textContent = 'Timp scurs: ' + rssDuration(Math.floor(seconds));
+                if (ready.length) bar.value = ready.length;
+                const body = dialog.querySelector('.ec-body');
+                if (publishing) {
+                    dialog.querySelector('.ec-title').textContent = 'RSS — se publică…';
+                    body.textContent = 'Fluxurile EN și RO sunt generate. Le public și le verific prin FTP…';
+                } else if (ready.length) {
+                    body.textContent = 'Generez fluxurile în Principal 2022… Gata: ' + ready.join(', ') + ' (' + ready.length + '/2).';
+                }
+            };
+            const poll = async () => {
+                if (reading || finished) return;
+                reading = true;
+                try {
+                    const response = await fetch('?action=generateRSSStatus&job=' + job, { cache: 'no-store' });
+                    if (!response.ok) return;
+                    const update = (await response.json()).progress;
+                    if (update && !finished) {
+                        state = update;
+                        renderProgress();
+                    }
+                } catch (_) { /* Cronometrul rămâne activ dacă o cerere de progres eșuează. */ }
+                finally { reading = false; }
+            };
+            renderProgress();
+            const ticker = setInterval(renderProgress, 1000);
+            const polling = setInterval(poll, 500);
             try {
-                const r = await (await fetch('?action=generateRSS', {method:'POST'})).json();
-                showEmailConsole(r.ok ? 'RSS — gata' : 'RSS — eroare', r.log || r.error, r.ok ? '#4ade80' : '#f87171');
-            } catch (e) { showEmailConsole('RSS — eroare', e.message, '#f87171'); }
-            finally { button.disabled = false; rssGenerating = false; }
+                const response = await fetch('?action=generateRSS', { method: 'POST', body: new URLSearchParams({ job }) });
+                if (!response.ok) throw new Error('Serverul a răspuns cu HTTP ' + response.status + '.');
+                const result = await response.json();
+                if (result.ok && result.generationSeconds > 0 && result.publishSeconds > 0) {
+                    try {
+                        localStorage.setItem(RSS_TIMING_KEY, JSON.stringify({
+                            generation: result.generationSeconds, publish: result.publishSeconds
+                        }));
+                    } catch (_) { }
+                }
+                showEmailConsole(result.ok ? 'RSS — gata' : 'RSS — eroare', result.log || result.error, result.ok ? '#4ade80' : '#f87171');
+            } catch (error) {
+                showEmailConsole('RSS — eroare', error.message, '#f87171');
+            } finally {
+                finished = true;
+                clearInterval(ticker);
+                clearInterval(polling);
+                panel.remove();
+                button.disabled = false;
+                rssGenerating = false;
+            }
         }
         // Recuperările/corectările făcute automat rămân în fereastră până apeși „Am înțeles”
         // (raportul de pe server se suprascrie la rularea următoare și altfel nu le-ai mai vedea).
@@ -12675,6 +13186,8 @@ if (isset($_GET['action'])) {
                 if (categoryPairSyncPromise) return syncCategoryPairs(applyIds, force);
             }
             window.categoryPairSyncRunning = true;
+            const finishLoading = beginRoEnCheck(applying
+                ? 'Aplic modificările RO–EN…' : 'Verific corespondențele RO–EN…');
             categoryPairSyncPromise = (async () => {
                 const stampAtStart = await getSiteStamp();
                 const exclude = tabs.filter(t => t.isDirty || (t.id === activeTabId && editor && normalizeHtmlForSyncCompare(editor.getValue()) !== normalizeHtmlForSyncCompare(t.originalContent))).map(t => t.filePath).filter(Boolean);
@@ -12733,6 +13246,7 @@ if (isset($_GET['action'])) {
             finally {
                 categoryPairSyncPromise = null;
                 window.categoryPairSyncRunning = false;
+                finishLoading();
             }
         }
         async function checkIdleCategoryPairs() {
@@ -14742,7 +15256,7 @@ if (isset($_GET['action'])) {
                         if (data.ok && data.results && data.results.length === 1) {
                             resolveTabPath(data.results[0]);
                         } else if (data.ok && data.results && data.results.length > 1) {
-                            const draggedContent = editor.getValue().replace(/\r\n/g, '\n');
+                            const draggedContent = content.replace(/\r\n?/g, '\n');
                             Promise.all(
                                 data.results.map(path =>
                                     fetch('?action=load&file=' + encodeURIComponent(path))
@@ -14754,7 +15268,7 @@ if (isset($_GET['action'])) {
                                 const same = [];
                                 for (let i = 0; i < loaded.length; i++) {
                                     if (loaded[i] && loaded[i].ok &&
-                                        (loaded[i].content || '').replace(/\r\n/g, '\n') === draggedContent) {
+                                        (loaded[i].content || '').replace(/\r\n?/g, '\n') === draggedContent) {
                                         same.push(data.results[i]);
                                     }
                                 }
@@ -14803,6 +15317,7 @@ if (isset($_GET['action'])) {
             renderSidebarRecent();
             // Restore unsaved tabs from backup (e.g. after power loss)
             restoreBackupTabs();
+            runHtmlLineEndingCheck();
             // Restore sidebar visibility from last session
             try {
                 const sv = localStorage.getItem('htmlEditorSidebarVisible');
