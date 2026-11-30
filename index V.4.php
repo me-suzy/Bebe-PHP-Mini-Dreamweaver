@@ -22,11 +22,12 @@ function resolve_path($p, $ROOT)
 // Read a file and guarantee UTF-8 output (no BOM).
 // Handles: UTF-8 BOM, UTF-16 LE BOM, UTF-16 BE BOM, ISO-8859-1, Windows-1252.
 // Also updates the in-content charset declaration so the editor and saved file stay consistent.
-function read_file_as_utf8($path)
+function read_file_as_utf8($path, &$revision = null)
 {
     $content = file_get_contents($path);
     if ($content === false)
         return false;
+    if (func_num_args() > 1) $revision = hash('sha256', $content);
 
     // ── Detect and strip BOM signatures ──
     if (substr($content, 0, 3) === "\xEF\xBB\xBF") {
@@ -154,34 +155,56 @@ function create_pre_save_backup($full)
     return $backupPath;
 }
 
-function normalize_html_isolated_cr($source, &$count)
+function normalize_html_invisible_text($source, array &$counts)
 {
-    $count = 0;
-    if (strpos($source, "\0") === false) {
-        return preg_replace('/\r(?!\n)/', "\n", $source, -1, $count);
-    }
+    $source = preg_replace('/\r(?!\n)/', "\n", $source, -1, $counts['cr']);
+    if ($source === null) return null;
 
-    // Handle wide encodings in place by replacing only the low byte of an aligned CR.
-    foreach (["\xFF\xFE\0\0" => [4, 0], "\0\0\xFE\xFF" => [4, 3],
-              "\xFF\xFE" => [2, 0], "\xFE\xFF" => [2, 1]] as $bom => [$width, $lowByte]) {
-        if (!str_starts_with($source, $bom)) continue;
-        $cr = substr_replace(str_repeat("\0", $width), "\r", $lowByte, 1);
-        $lf = substr_replace($cr, "\n", $lowByte, 1);
-        $end = strlen($source);
-        for ($offset = $width; $offset + $width <= $end; $offset += $width) {
-            if (substr($source, $offset, $width) === $cr && substr($source, $offset + $width, $width) !== $lf) {
-                $source[$offset + $lowByte] = "\n";
-                $count++;
-            }
+    $zwsp = '(?:' . "\u{200B}" . '|&#(?:0*8203(?:;|(?![0-9]))|[xX]0*200[bB](?:;|(?![0-9A-Fa-f])))|&(?:ZeroWidthSpace|Negative(?:VeryThin|Thin|Medium|Thick)Space);)';
+    $counts['zwsp'] = preg_match_all('~' . $zwsp . '~', $source);
+    if ($counts['zwsp'] === false) return null;
+    if (!$counts['zwsp']) return $source;
+
+    // Preserve surrounding bytes in legacy HTML. Use Unicode word boundaries in UTF-8.
+    $utf8 = mb_check_encoding($source, 'UTF-8');
+    $word = '[\p{L}\p{M}\p{N}]';
+    $literalWord = $utf8 ? $word : '[A-Za-z0-9\xC0-\xD6\xD8-\xF6\xF8-\xFF]';
+    $edge = '(?:' . $literalWord . '|&(?:#[0-9]+|#[xX][0-9A-Fa-f]+|[A-Za-z][A-Za-z0-9]*);)';
+    $inlineTags = '(?:</?(?:a|b|em|i|span|strong|small|sub|sup|u|s|mark|code)(?:\s[^<>]*)?>)*';
+    $run = '(?:' . $zwsp . '++' . $inlineTags . ')++';
+    $pattern = '~(' . $edge . ')(' . $inlineTags . ')(' . $run . ')(?=(' . $edge . '))~' . ($utf8 ? 'u' : '');
+    $source = preg_replace_callback($pattern, static function ($match) use ($word, $zwsp) {
+        $wordEdges = [];
+        foreach ([$match[1], $match[4]] as $edge) {
+            $wordEdges[] = $edge[0] !== '&' || preg_match('~^' . $word . '$~u', html_entity_decode($edge, ENT_QUOTES | ENT_HTML5, 'UTF-8'));
         }
-        return $source;
+        $tags = preg_replace('~' . $zwsp . '~', '', $match[3]);
+        return $match[1] . $match[2] . ($wordEdges[0] && $wordEdges[1] ? ' ' : '') . $tags;
+    }, $source);
+    return $source === null ? null : preg_replace('~' . $zwsp . '++~', '', $source);
+}
+
+function normalize_html_invisible_characters($source, &$counts)
+{
+    $counts = ['cr' => 0, 'zwsp' => 0];
+    if (strpos($source, "\0") === false) {
+        return normalize_html_invisible_text($source, $counts);
     }
 
-    // The encoding cannot be identified safely from these bytes.
+    // Wide encodings are identified by their BOM and written back in the same encoding.
+    foreach (["\xFF\xFE\0\0" => 'UTF-32LE', "\0\0\xFE\xFF" => 'UTF-32BE',
+              "\xFF\xFE" => 'UTF-16LE', "\xFE\xFF" => 'UTF-16BE'] as $bom => $encoding) {
+        if (!str_starts_with($source, $bom)) continue;
+        $body = substr($source, strlen($bom));
+        if (!mb_check_encoding($body, $encoding)) return null;
+        $updated = normalize_html_invisible_text(mb_convert_encoding($body, 'UTF-8', $encoding), $counts);
+        if ($updated === null) return null;
+        return array_sum($counts) ? $bom . mb_convert_encoding($updated, $encoding, 'UTF-8') : $source;
+    }
     return null;
 }
 
-function html_line_ending_files($directory, $relative, array &$errors)
+function html_invisible_character_files($directory, $relative, array &$errors)
 {
     $entries = @scandir($directory);
     if ($entries === false) {
@@ -198,14 +221,21 @@ function html_line_ending_files($directory, $relative, array &$errors)
         if ($resolved === false || $resolved !== $path) continue;
 
         if (is_dir($path)) {
-            yield from html_line_ending_files($path, $file, $errors);
+            yield from html_invisible_character_files($path, $file, $errors);
         } elseif (preg_match('/\.html?$/i', $name) && is_file($path)) {
             yield $file => $path;
         }
     }
 }
 
-function repair_html_isolated_cr($path)
+function write_html_repair_bytes($handle, $content)
+{
+    $length = strlen($content);
+    return rewind($handle) && @fwrite($handle, $content) === $length
+        && @ftruncate($handle, $length) && @fflush($handle);
+}
+
+function repair_html_invisible_characters($path)
 {
     $handle = @fopen($path, 'r+b');
     if ($handle === false) return ['error' => 'Fișierul nu poate fi deschis pentru scriere.'];
@@ -214,16 +244,15 @@ function repair_html_isolated_cr($path)
         if (!flock($handle, LOCK_EX)) return ['error' => 'Fișierul nu poate fi blocat pentru scriere.'];
         $source = stream_get_contents($handle);
         if ($source === false) return ['error' => 'Fișierul nu poate fi citit.'];
-        $updated = normalize_html_isolated_cr($source, $count);
+        $updated = normalize_html_invisible_characters($source, $counts);
         if ($updated === null) return ['error' => 'Codificarea fișierului nu poate fi identificată.'];
-        if (!$count) return ['count' => 0];
+        $result = ['count' => array_sum($counts)] + $counts;
+        if (!$result['count']) return $result;
 
         if (!create_pre_save_backup($path)) return ['error' => 'Nu s-a putut crea copia de siguranță.'];
-        if (rewind($handle) && @fwrite($handle, $updated) === strlen($updated) && @fflush($handle)) {
-            return ['count' => $count];
-        }
+        if (write_html_repair_bytes($handle, $updated)) return $result;
 
-        $restored = rewind($handle) && @fwrite($handle, $source) === strlen($source) && @fflush($handle);
+        $restored = write_html_repair_bytes($handle, $source);
         return ['error' => $restored
             ? 'Scrierea a eșuat. Conținutul anterior a fost restaurat.'
             : 'Scrierea a eșuat. Conținutul anterior este în copia de siguranță.'];
@@ -452,6 +481,97 @@ function date_duble_category_entries($html, $lang)
         }
     }
     return $entries;
+}
+
+const HOMEPAGE_INDEX_LIMIT = 15;
+
+function homepage_index_language($path, $root)
+{
+    if (strcasecmp(basename(str_replace('\\', '/', $path)), 'index.html') !== 0) return null;
+    $actual = realpath($path);
+    foreach (['ro', 'en'] as $lang) {
+        $expected = realpath(resolve_path('Principal/' . $lang . '/index.html', $root));
+        if ($actual !== false && $expected !== false && strcasecmp($actual, $expected) === 0) return $lang;
+    }
+    return null;
+}
+
+function homepage_index_entries($html, $lang)
+{
+    if (!preg_match('~<!--\s*ARTICOL CATEGORIE START\s*-->(.*?)<!--\s*ARTICOL CATEGORIE FINAL\s*-->~is', $html, $region)) {
+        throw new RuntimeException('Marcajele listei de articole lipsesc din ' . $lang . '/index.html.');
+    }
+    $entries = date_duble_category_entries($html, $lang);
+    $links = preg_match_all('~<a\b[^>]*\sclass\s*=\s*["\'][^"\']*\blinkMare\b[^"\']*["\'][^>]*>~i', $region[1]);
+    $ends = preg_match_all('~<p\b[^>]*\sclass\s*=\s*["\']text_obisnuit["\'][^>]*>\s*</p\s*>~i', $region[1]);
+    if ($links !== count($entries) || $ends !== count($entries)) {
+        throw new RuntimeException('Lista din ' . $lang . '/index.html conține blocuri de articol incomplete.');
+    }
+    return $entries;
+}
+
+function save_homepage_index($path, $lang, $candidate = null, $expectedRevision = '', $explicitInsert = false)
+{
+    $handle = @fopen($path, 'r+b');
+    if ($handle === false) return ['ok' => false, 'error' => 'Nu se poate deschide ' . $lang . '/index.html pentru scriere.'];
+    try {
+        if (!flock($handle, LOCK_EX)) return ['ok' => false, 'error' => 'Nu se poate bloca indexul pentru scriere.'];
+        $source = stream_get_contents($handle);
+        if ($source === false) return ['ok' => false, 'error' => 'Nu se poate citi indexul.'];
+        if ($expectedRevision !== '' && !hash_equals(hash('sha256', $source), $expectedRevision)) {
+            return ['ok' => false, 'stale' => true, 'error' => 'Indexul s-a schimbat. Reîncearcă salvarea.'];
+        }
+
+        $content = $candidate ?? $source;
+        $entries = homepage_index_entries($content, $lang);
+        $added = [];
+        if ($candidate !== null) {
+            $previous = date_duble_category_entries($source, $lang);
+            $seen = array_fill_keys(array_map('strtolower', array_column($previous, 'article')), true);
+            foreach ($entries as $entry) {
+                if (!isset($seen[strtolower($entry['article'])])) $added[] = $entry;
+            }
+        }
+
+        // To-INDEX always keeps the newly selected article, including a backdated one.
+        $removable = $entries;
+        if ($explicitInsert && count($added) === 1) {
+            $addedStart = $added[0]['start'];
+            $removable = array_values(array_filter($entries, static fn($entry) => $entry['start'] !== $addedStart));
+        }
+        $overflow = max(0, count($entries) - HOMEPAGE_INDEX_LIMIT);
+        $removed = $overflow ? array_slice($removable, -$overflow) : [];
+        foreach (array_reverse($removed) as $entry) {
+            $content = substr_replace($content, '', $entry['start'], $entry['length']);
+        }
+
+        $backup = null;
+        if ($content !== $source) {
+            $backup = create_pre_save_backup($path);
+            if (!$backup) return ['ok' => false, 'error' => 'Copia de siguranță a indexului nu a putut fi creată.'];
+            if (!write_html_repair_bytes($handle, $content)) {
+                $restored = write_html_repair_bytes($handle, $source);
+                return ['ok' => false, 'error' => $restored
+                    ? 'Scrierea indexului a eșuat. Conținutul anterior a fost restaurat.'
+                    : 'Scrierea indexului a eșuat. Conținutul anterior este în copia de siguranță.'];
+            }
+        }
+
+        $update = $added || $removed ? [
+            'file' => $lang . '/index.html',
+            'before' => count($entries),
+            'after' => count($entries) - count($removed),
+            'added' => array_map(static fn($entry) => $entry['title'] ?: $entry['article'], $added),
+            'removed' => array_map(static fn($entry) => $entry['title'] ?: $entry['article'], $removed),
+        ] : null;
+        $result = ['ok' => true, 'file' => $path, 'backup' => $backup, 'indexUpdate' => $update];
+        if ($candidate !== null) $result['content'] = $content;
+        return $result;
+    } catch (RuntimeException $error) {
+        return ['ok' => false, 'error' => $error->getMessage()];
+    } finally {
+        fclose($handle);
+    }
 }
 
 function date_duble_category_excluded($filename)
@@ -1598,21 +1718,21 @@ if (isset($_GET['action'])) {
                 $errors[] = ['file' => $lang, 'error' => 'Directorul nu a fost găsit.'];
                 continue;
             }
-            foreach (html_line_ending_files($directory, $lang, $errors) as $file => $path) {
+            foreach (html_invisible_character_files($directory, $lang, $errors) as $file => $path) {
                 if ($repair) {
                     if (!isset($requested[$file])) continue;
                     unset($requested[$file]);
-                    $results[$file] = repair_html_isolated_cr($path);
+                    $results[$file] = repair_html_invisible_characters($path);
                     continue;
                 }
 
                 $source = @file_get_contents($path);
                 if ($source === false) {
                     $errors[] = ['file' => $file, 'error' => 'Fișierul nu poate fi citit.'];
-                } elseif (normalize_html_isolated_cr($source, $count) === null) {
+                } elseif (normalize_html_invisible_characters($source, $counts) === null) {
                     $errors[] = ['file' => $file, 'error' => 'Codificarea fișierului nu poate fi identificată.'];
-                } elseif ($count) {
-                    $results[$file] = ['count' => $count];
+                } elseif (array_sum($counts)) {
+                    $results[$file] = ['count' => array_sum($counts)] + $counts;
                 }
             }
         }
@@ -2276,12 +2396,12 @@ if (isset($_GET['action'])) {
             echo json_encode(['ok' => false, 'error' => 'Fisierul nu exista: ' . $full]);
             exit;
         }
-        $txt = read_file_as_utf8($full);
+        $txt = read_file_as_utf8($full, $revision);
         if ($txt === false) {
             echo json_encode(['ok' => false, 'error' => 'Nu se poate citi fisierul']);
             exit;
         }
-        echo json_encode(['ok' => true, 'file' => $full, 'content' => $txt], JSON_UNESCAPED_UNICODE);
+        echo json_encode(['ok' => true, 'file' => $full, 'content' => $txt, 'revision' => $revision], JSON_UNESCAPED_UNICODE);
         exit;
     }
 
@@ -2369,6 +2489,21 @@ if (isset($_GET['action'])) {
         exit;
     }
 
+    if ($action === 'trimHomepageIndexes' && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
+        $updates = [];
+        $errors = [];
+        foreach (['ro', 'en'] as $lang) {
+            $result = save_homepage_index(resolve_path('Principal/' . $lang . '/index.html', $ROOT), $lang);
+            if (!$result['ok']) {
+                $errors[] = $lang . '/index.html — ' . $result['error'];
+            } elseif ($result['indexUpdate']) {
+                $updates[] = $result['indexUpdate'];
+            }
+        }
+        echo json_encode(['ok' => true, 'updates' => $updates, 'errors' => $errors], JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
+        exit;
+    }
+
     // Save file - supports both relative and absolute paths
     if ($action === 'save' && $_SERVER['REQUEST_METHOD'] === 'POST') {
         $file = isset($_POST['file']) ? $_POST['file'] : '';
@@ -2409,6 +2544,14 @@ if (isset($_GET['action'])) {
                 ], JSON_UNESCAPED_UNICODE);
                 exit;
             }
+        }
+
+        $indexLang = homepage_index_language($full, $ROOT);
+        if ($indexLang !== null) {
+            $result = save_homepage_index($full, $indexLang, $content, (string) ($_POST['revision'] ?? ''), ($_POST['indexInsert'] ?? '') === '1');
+            $result['metaSynced'] = $metaSynced;
+            echo json_encode($result, JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
+            exit;
         }
 
         $backupPath = ($existingOnDisk !== false) ? create_pre_save_backup($full) : false;
@@ -3600,7 +3743,24 @@ if (isset($_GET['action'])) {
             to { transform: rotate(360deg); }
         }
 
-        #htmlLineEndingDialog {
+        #homepageIndexNotice {
+            box-sizing: border-box;
+            width: min(660px, calc(100vw - 32px));
+            max-height: calc(100vh - 32px);
+            padding: 20px 24px;
+            border: 1px solid #536480;
+            border-radius: 12px;
+            background: #202532;
+            color: #f1f5f9;
+        }
+        #homepageIndexNotice::backdrop { background: #0009; }
+        #homepageIndexNotice h2 { margin: 0 0 10px; font-size: 19px; }
+        #homepageIndexNotice ul { padding: 0; list-style: none; }
+        #homepageIndexNotice li { padding: 8px 0; white-space: pre-line; overflow-wrap: anywhere; }
+        #homepageIndexNotice li + li { border-top: 1px solid #374151; }
+        #homepageIndexNotice form { display: flex; justify-content: flex-end; }
+
+        #htmlInvisibleDialog {
             box-sizing: border-box;
             width: min(780px, calc(100vw - 32px));
             max-height: calc(100vh - 32px);
@@ -3611,9 +3771,9 @@ if (isset($_GET['action'])) {
             color: #f1f5f9;
             box-shadow: 0 20px 60px #0009;
         }
-        #htmlLineEndingDialog::backdrop { background: #0009; }
-        #htmlLineEndingDialog h2 { margin: 0 0 10px; font-size: 19px; }
-        #htmlLineEndingDialog ul {
+        #htmlInvisibleDialog::backdrop { background: #0009; }
+        #htmlInvisibleDialog h2 { margin: 0 0 10px; font-size: 19px; }
+        #htmlInvisibleDialog ul {
             max-height: min(48vh, 440px);
             overflow: auto;
             margin: 12px 0;
@@ -3622,20 +3782,20 @@ if (isset($_GET['action'])) {
             border-radius: 8px;
             list-style: none;
         }
-        #htmlLineEndingDialog li {
+        #htmlInvisibleDialog li {
             display: grid;
             grid-template-columns: minmax(0, 1fr) minmax(94px, 30%);
             gap: 12px;
             padding: 6px 0;
             overflow-wrap: anywhere;
         }
-        #htmlLineEndingDialog li + li { border-top: 1px solid #374151; }
-        #htmlLineEndingDialog li span:last-child { color: #cbd5e1; }
-        #htmlLineEndingDialog li[data-status="fixed"] span:last-child { color: #86efac; }
-        #htmlLineEndingDialog li[data-status="error"] span:last-child { color: #fca5a5; }
-        #htmlLineEndingDialog form { display: flex; justify-content: flex-end; gap: 10px; }
-        #htmlLineEndingRepair { background: #166534; color: #fff; font-weight: 700; }
-        #htmlLineEndingDialog button:disabled { opacity: .55; cursor: wait; }
+        #htmlInvisibleDialog li + li { border-top: 1px solid #374151; }
+        #htmlInvisibleDialog li span:last-child { color: #cbd5e1; }
+        #htmlInvisibleDialog li[data-status="fixed"] span:last-child { color: #86efac; }
+        #htmlInvisibleDialog li[data-status="error"] span:last-child { color: #fca5a5; }
+        #htmlInvisibleDialog form { display: flex; justify-content: flex-end; gap: 10px; }
+        #htmlInvisibleRepair { background: #166534; color: #fff; font-weight: 700; }
+        #htmlInvisibleDialog button:disabled { opacity: .55; cursor: wait; }
 
         @media (prefers-reduced-motion: reduce) {
             .ro-en-check-spinner { animation: none; }
@@ -3649,14 +3809,19 @@ if (isset($_GET['action'])) {
         <span class="ro-en-check-spinner" aria-hidden="true"></span>
         <span id="roEnCheckLoaderMessage"></span>
     </div>
-    <dialog id="htmlLineEndingDialog" aria-labelledby="htmlLineEndingTitle">
-        <h2 id="htmlLineEndingTitle">Sfârșituri de linie în fișierele HTML</h2>
-        <p id="htmlLineEndingSummary" role="status"></p>
-        <ul id="htmlLineEndingList" aria-label="Fișiere verificate"></ul>
+    <dialog id="htmlInvisibleDialog" aria-labelledby="htmlInvisibleTitle">
+        <h2 id="htmlInvisibleTitle">Caractere invizibile în fișierele HTML</h2>
+        <p id="htmlInvisibleSummary" role="status"></p>
+        <ul id="htmlInvisibleList" aria-label="Fișiere verificate"></ul>
         <form method="dialog">
-            <button id="htmlLineEndingClose" type="submit" autofocus>Închide</button>
-            <button id="htmlLineEndingRepair" type="button">REPARĂ</button>
+            <button id="htmlInvisibleClose" type="submit" autofocus>Închide</button>
+            <button id="htmlInvisibleRepair" type="button">REPARĂ</button>
         </form>
+    </dialog>
+    <dialog id="homepageIndexNotice" aria-labelledby="homepageIndexNoticeTitle">
+        <h2 id="homepageIndexNoticeTitle">Actualizarea indexurilor RO și EN</h2>
+        <ul id="homepageIndexNoticeList"></ul>
+        <form method="dialog"><button type="submit" autofocus>Închide</button></form>
     </dialog>
     <!-- Save Confirm Dialog -->
     <div id="saveConfirmOverlay"
@@ -4406,6 +4571,7 @@ if (isset($_GET['action'])) {
             // Scroll active tab into view
             var activeEl = bar.querySelector('.editor-tab.active');
             if (activeEl) activeEl.scrollIntoView({ behavior: 'smooth', inline: 'nearest', block: 'nearest' });
+            flushHomepageIndexNotices();
         }
 
         // Saving changes a tab's label/dirty state, not the tab list or its scroll position.
@@ -5959,6 +6125,76 @@ if (isset($_GET['action'])) {
         const TO_INDEX_RO_HTML_PATH = 'e:/Carte/BB/17 - Site Leadership/Principal/ro/index.html';
         const TO_INDEX_EN_HTML_PATH = 'e:/Carte/BB/17 - Site Leadership/Principal/en/index.html';
 
+        const homepageIndexNoticeKey = 'miniDreamweaverHomepageIndexNotices';
+        let homepageIndexNotices = [];
+        let homepageIndexStartup = 'waiting';
+        try {
+            const saved = JSON.parse(localStorage.getItem(homepageIndexNoticeKey) || '[]');
+            if (Array.isArray(saved)) homepageIndexNotices = saved;
+        } catch (_) {}
+
+        function persistHomepageIndexNotices() {
+            try { localStorage.setItem(homepageIndexNoticeKey, JSON.stringify(homepageIndexNotices)); }
+            catch (_) {}
+        }
+
+        function queueHomepageIndexNotice(update) {
+            if (!update) return;
+            homepageIndexNotices.push(update);
+            persistHomepageIndexNotices();
+            flushHomepageIndexNotices();
+        }
+
+        function flushHomepageIndexNotices() {
+            if (tabs.some(tab => {
+                const name = tab.filePath || tab.fileName;
+                return tab.type !== 'browser' && (!name || /\.html?$/i.test(name) || isTemplatePath(name));
+            }) || document.querySelector('dialog[open]')) return;
+
+            if (homepageIndexStartup === 'pending') {
+                homepageIndexStartup = 'checking';
+                fetch('?action=trimHomepageIndexes', { method: 'POST' })
+                    .then(async response => {
+                        const data = await response.json();
+                        if (!response.ok || !data.ok) throw new Error(data.error || 'Verificarea indexurilor a eșuat.');
+                        homepageIndexNotices.push(...data.updates);
+                        if (data.errors.length) homepageIndexNotices.push({ error: data.errors.join('\n') });
+                        persistHomepageIndexNotices();
+                    })
+                    .catch(error => toast(error.message))
+                    .finally(() => {
+                        homepageIndexStartup = 'done';
+                        flushHomepageIndexNotices();
+                    });
+                return;
+            }
+            if (homepageIndexStartup !== 'done' || !homepageIndexNotices.length) return;
+
+            const dialog = document.getElementById('homepageIndexNotice');
+            const list = document.getElementById('homepageIndexNoticeList');
+            const shown = homepageIndexNotices.length;
+            list.replaceChildren();
+            for (const update of homepageIndexNotices) {
+                const item = document.createElement('li');
+                const lines = update.error ? [update.error] : [
+                    update.file + ' · ' + (update.before > update.after
+                        ? update.before + ' articole înainte de limitare, ' + update.after + ' după.'
+                        : update.after + ' articole în listă.'),
+                    ...update.added.map(title => 'Adăugat — ' + title),
+                    ...update.removed.map(title => 'Eliminat — ' + title),
+                    ...(update.dateNote ? [update.dateNote] : []),
+                ];
+                item.textContent = lines.join('\n');
+                list.appendChild(item);
+            }
+            dialog.addEventListener('close', () => {
+                homepageIndexNotices.splice(0, shown);
+                persistHomepageIndexNotices();
+                flushHomepageIndexNotices();
+            }, { once: true });
+            dialog.showModal();
+        }
+
         function getToIndexPathForFile(filePath) {
             if (!filePath) return TO_INDEX_RO_HTML_PATH;
             const norm = String(filePath).replace(/\\/g, '/').toLowerCase();
@@ -6642,17 +6878,21 @@ if (isset($_GET['action'])) {
                     const body = new URLSearchParams();
                     body.append('file', targetPath);
                     body.append('content', merged.html);
-                    await fetch(apiBase + '?action=save', { method: 'POST', body: body });
+                    if (loadData.revision) body.append('revision', loadData.revision);
+                    const saved = await (await fetch(apiBase + '?action=save', { method: 'POST', body })).json();
+                    if (!saved.ok) return;
+                    queueHomepageIndexNotice(saved.indexUpdate);
 
+                    const savedHtml = saved.content ?? merged.html;
                     var t = findTabByPath(targetPath);
                     if (t) {
-                        t.editorContent = merged.html;
-                        t.originalContent = merged.html;
-                        t.originalContentNorm = normalizeHtmlForCompare(merged.html);
+                        t.editorContent = savedHtml;
+                        t.originalContent = savedHtml;
+                        t.originalContentNorm = normalizeHtmlForCompare(savedHtml);
                         t.isDirty = false;
                         if (t.id === activeTabId && editor) {
                             isSyncFromDesign = true;
-                            editor.setValue(merged.html);
+                            editor.setValue(savedHtml);
                             isSyncFromDesign = false;
                         }
                         updateTabPresentation(t);
@@ -8282,8 +8522,8 @@ if (isset($_GET['action'])) {
             };
         }
 
-        async function runHtmlLineEndingCheck() {
-            const finishLoading = beginRoEnCheck('Verific sfârșiturile de linie în fișierele RO și EN…');
+        async function runHtmlInvisibleCharacterCheck() {
+            const finishLoading = beginRoEnCheck('Verific caracterele invizibile în fișierele RO și EN…');
             let scan;
             try {
                 const response = await fetch('?action=scanHtmlLineEndings', { cache: 'no-store' });
@@ -8299,11 +8539,11 @@ if (isset($_GET['action'])) {
             const files = Object.entries(scan.files);
             if (!files.length && !scan.errors.length) return;
 
-            const dialog = document.getElementById('htmlLineEndingDialog');
-            const summary = document.getElementById('htmlLineEndingSummary');
-            const list = document.getElementById('htmlLineEndingList');
-            const repair = document.getElementById('htmlLineEndingRepair');
-            const close = document.getElementById('htmlLineEndingClose');
+            const dialog = document.getElementById('htmlInvisibleDialog');
+            const summary = document.getElementById('htmlInvisibleSummary');
+            const list = document.getElementById('htmlInvisibleList');
+            const repair = document.getElementById('htmlInvisibleRepair');
+            const close = document.getElementById('htmlInvisibleClose');
             const rows = new Map();
             const addRow = (file, message, status) => {
                 const row = document.createElement('li');
@@ -8319,7 +8559,10 @@ if (isset($_GET['action'])) {
 
             list.replaceChildren();
             for (const [file, info] of files) {
-                rows.set(file, addRow(file, info.count + ' × CR izolat', 'pending'));
+                const details = [];
+                if (info.cr) details.push(info.cr + ' × CR izolat');
+                if (info.zwsp) details.push(info.zwsp + ' × ZWSP');
+                rows.set(file, addRow(file, details.join(' · '), 'pending'));
             }
             for (const issue of scan.errors) addRow(issue.file, issue.error, 'error');
 
@@ -8648,35 +8891,47 @@ if (isset($_GET['action'])) {
             const apiBase = window.location.pathname.replace(/[#?].*$/, '');
             toast('To-INDEX: citesc index…');
             try {
-                const loadUrl = apiBase + '?action=load&file=' + encodeURIComponent(indexPath);
-                const res = await fetch(loadUrl);
-                const data = await res.json();
-                if (!data.ok) {
-                    toast('Nu pot citi index: ' + (data.error || 'eroare'));
+                for (let attempt = 0; attempt < 2; attempt++) {
+                    const loadUrl = apiBase + '?action=load&file=' + encodeURIComponent(indexPath);
+                    const res = await fetch(loadUrl, { cache: 'no-store' });
+                    const data = await res.json();
+                    if (!data.ok) {
+                        toast('Nu pot citi index: ' + (data.error || 'eroare'));
+                        return;
+                    }
+                    const idx = data.content || '';
+                    const newerEntry = newerIndexEntry(idx, block);
+                    const merged = mergeCategoryBlockIntoIndex(idx, block, { explicitInsert: true });
+                    if (!merged.ok) {
+                        toast(merged.msg);
+                        return;
+                    }
+                    if (merged.action === 'skip') {
+                        toast('To-INDEX: ' + merged.msg);
+                        return;
+                    }
+                    const body = new URLSearchParams();
+                    body.append('file', indexPath);
+                    body.append('content', merged.html);
+                    body.append('indexInsert', '1');
+                    if (data.revision) body.append('revision', data.revision);
+                    const resSave = await fetch(apiBase + '?action=save', { method: 'POST', body });
+                    const saveData = await resSave.json();
+                    if (!saveData.ok) {
+                        if (saveData.stale && attempt === 0) continue;
+                        toast('Nu pot salva index: ' + (saveData.error || 'eroare'));
+                        return;
+                    }
+                    if (saveData.indexUpdate && newerEntry) {
+                        saveData.indexUpdate.dateNote = 'Articolul adăugat este anterior intrării ' + newerEntry.file + '.';
+                    }
+                    queueHomepageIndexNotice(saveData.indexUpdate);
+                    if (!saveData.indexUpdate) {
+                        toast('To-INDEX: ' + merged.msg);
+                        if (newerEntry) showIndexDateNotice(newerEntry);
+                    }
                     return;
                 }
-                const idx = data.content || '';
-                const newerEntry = newerIndexEntry(idx, block);
-                const merged = mergeCategoryBlockIntoIndex(idx, block, { explicitInsert: true });
-                if (!merged.ok) {
-                    toast(merged.msg);
-                    return;
-                }
-                if (merged.action === 'skip') {
-                    toast('To-INDEX: ' + merged.msg);
-                    return;
-                }
-                const body = new URLSearchParams();
-                body.append('file', indexPath);
-                body.append('content', merged.html);
-                const resSave = await fetch(apiBase + '?action=save', { method: 'POST', body });
-                const saveData = await resSave.json();
-                if (!saveData.ok) {
-                    toast('Nu pot salva index: ' + (saveData.error || 'eroare'));
-                    return;
-                }
-                toast('To-INDEX: ' + merged.msg);
-                if (newerEntry) showIndexDateNotice(newerEntry);
             } catch (e) {
                 console.error(e);
                 toast('To-INDEX: ' + (e.message || String(e)));
@@ -10401,6 +10656,8 @@ if (isset($_GET['action'])) {
                     return;
                 }
                 if (savedFromTemplate) { templateWritten = true; addToRecentFiles(currentFile); }
+                if (typeof data.content === 'string') contentToSave = data.content;
+                queueHomepageIndexNotice(data.indexUpdate);
                 // Dacă doar serverul a sincronizat meta (client vechi / cache), reîncarcă fișierul salvat
                 if (data.metaSynced && contentToSave === rawContent && data.file) {
                     try {
@@ -10428,7 +10685,7 @@ if (isset($_GET['action'])) {
                     // Save-time normalization updates the source only. Keep the live Design
                     // DOM, selection and scroll intact; the clean baseline is recorded below.
                 }
-                if (data.metaSynced || contentToSave !== rawContent) {
+                if (data.metaSynced || (typeof data.content !== 'string' && contentToSave !== rawContent)) {
                     toast('Meta description și titluri pagină actualizate din articol (SASA-1 / H1).');
                 }
                 isDirty = false;
@@ -15316,8 +15573,13 @@ if (isset($_GET['action'])) {
             renderRecentFiles();
             renderSidebarRecent();
             // Restore unsaved tabs from backup (e.g. after power loss)
-            restoreBackupTabs();
-            runHtmlLineEndingCheck();
+            document.addEventListener('close', event => {
+                if (event.target.id !== 'homepageIndexNotice') flushHomepageIndexNotices();
+            }, true);
+            Promise.allSettled([restoreBackupTabs(), runHtmlInvisibleCharacterCheck()]).then(() => {
+                homepageIndexStartup = 'pending';
+                flushHomepageIndexNotices();
+            });
             // Restore sidebar visibility from last session
             try {
                 const sv = localStorage.getItem('htmlEditorSidebarVisible');
