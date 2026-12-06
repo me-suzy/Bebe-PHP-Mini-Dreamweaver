@@ -439,6 +439,38 @@ function date_duble_flag($html, $lang)
     return count($names) === 1 ? reset($names) : null;
 }
 
+function latest_untranslated_article($base)
+{
+    $ro = $base . '/ro/';
+    $en = $base . '/en/';
+    $files = [];
+    foreach (new DirectoryIterator($ro) as $entry) {
+        $name = $entry->getFilename();
+        if (!$entry->isFile() || !preg_match('/^[a-z0-9][a-z0-9._-]*\.html?$/i', $name)) continue;
+        $files[] = ['name' => $name, 'created' => $entry->getCTime(), 'modified' => $entry->getMTime()];
+    }
+    usort($files, static function ($a, $b) {
+        return ($b['created'] <=> $a['created'])
+            ?: ($b['modified'] <=> $a['modified'])
+            ?: strcasecmp($a['name'], $b['name']);
+    });
+    foreach ($files as $file) {
+        $name = $file['name'];
+        $html = @file_get_contents($ro . $name);
+        if ($html === false) throw new RuntimeException('Nu pot citi articolul RO ' . $name);
+        if (strpos($html, '<!-- ARTICOL START -->') === false
+            || strpos($html, '<!-- SASA-1 -->') === false
+            || !preg_match('~<h1\b[^>]*\sclass\s*=\s*["\'][^"\']*\bden_articol\b~i', $html)) continue;
+
+        $paired = date_duble_flag($html, 'en');
+        if ($paired === null || !is_file($en . $paired)) return $name;
+        $english = @file_get_contents($en . $paired);
+        if ($english === false) throw new RuntimeException('Nu pot citi corespondentul EN ' . $paired);
+        if (strcasecmp(date_duble_flag($english, 'ro') ?? '', $name) !== 0) return $name;
+    }
+    return null;
+}
+
 function date_duble_ro_reference($base, $enName, $enHtml)
 {
     $roName = date_duble_flag($enHtml, 'ro');
@@ -557,12 +589,21 @@ function save_homepage_index($path, $lang, $candidate = null, $expectedRevision 
             }
         }
 
+        $removedByStart = array_column($removed, null, 'start');
+        $added = array_filter($added, static fn($entry) => !isset($removedByStart[$entry['start']]));
+        $entryLabel = static function ($entry) use ($path, $lang) {
+            $name = $entry['article'];
+            $html = @file_get_contents(dirname($path) . '/' . $name);
+            $title = $html === false ? null : extract_article_h1_title_plain_php($html);
+            return $lang . '/' . $name . ($title ? ' · ' . $title : '');
+        };
+
         $update = $added || $removed ? [
             'file' => $lang . '/index.html',
             'before' => count($entries),
             'after' => count($entries) - count($removed),
-            'added' => array_map(static fn($entry) => $entry['title'] ?: $entry['article'], $added),
-            'removed' => array_map(static fn($entry) => $entry['title'] ?: $entry['article'], $removed),
+            'added' => array_values(array_map($entryLabel, $added)),
+            'removed' => array_map($entryLabel, $removed),
         ] : null;
         $result = ['ok' => true, 'file' => $path, 'backup' => $backup, 'indexUpdate' => $update];
         if ($candidate !== null) $result['content'] = $content;
@@ -673,6 +714,72 @@ function date_duble_page_layout_errors($html, $kind, $lang)
     return $errors;
 }
 
+function date_duble_page_kind($html, $name)
+{
+    $kind = null;
+    if (strcasecmp($name, 'index.html') === 0) {
+        $kind = 'index';
+    } elseif (preg_match('~<h1\b[^>]*\sclass\s*=\s*["\'][^"\']*\bden_articol\b~i', $html)) {
+        $kind = 'article';
+    } elseif (preg_match('~<!--\s*ARTICOL\s+CATEGORIE\s+(?:START|FINAL)\s*-->|<span\b[^>]*\sclass\s*=\s*["\'][^"\']*\bden_articol\b[^>]*>\s*<a\b[^>]*\sclass\s*=\s*["\'][^"\']*\blinkMare\b~i', $html)) {
+        $kind = 'category';
+    } elseif (preg_match('~<!--\s*ARTICOL\s+(?:START|FINAL)\s*-->~i', $html)) {
+        $kind = 'article';
+    } elseif (preg_match('~<a\b[^>]*\sclass\s*=\s*["\'][^"\']*\blinkMare\b~i', $html)) {
+        $kind = 'category';
+    }
+    return $kind;
+}
+
+function date_duble_add_justify($html, $kind, $lang)
+{
+    $marker = $kind === 'article' ? 'ARTICOL' : 'ARTICOL\s+CATEGORIE';
+    $startCount = preg_match_all('~<!--\s*' . $marker . '\s+START\s*-->~i', $html, $starts, PREG_OFFSET_CAPTURE);
+    $endCount = preg_match_all('~<!--\s*' . $marker . '\s+FINAL\s*-->~i', $html, $ends, PREG_OFFSET_CAPTURE);
+    if ($startCount !== 1 || $endCount !== 1) return null;
+    [$startTag, $startOffset] = $starts[0][0];
+    $start = $startOffset + strlen($startTag);
+    $end = $ends[0][0][1];
+    if ($end <= $start) return null;
+
+    $gap = '\s*(?:<!--(?!\s*ARTICOL\b)(?:(?!-->).)*-->\s*)*';
+    $insideBody = $kind === 'article' && $lang === 'ro' && preg_match(
+        '~\G' . $gap . '<div\b(?=[^>]*\sitemprop\s*=\s*(?:["\']articleBody["\']|articleBody(?=[\s>])))[^>]*>~is',
+        $html, $body, 0, $start);
+    if ($insideBody) $start += strlen($body[0]);
+
+    if (!preg_match('~\G' . $gap . '\K~is', $html, $first, PREG_OFFSET_CAPTURE, $start)) return null;
+    $openAt = $first[0][1];
+    if ($openAt >= $end) return null;
+    if (preg_match('~\G<div\b(?=[^>]*\salign\s*=\s*(?:["\']justify["\']|justify(?=[\s>])))[^>]*>~i',
+        $html, $existing, 0, $openAt)) return $html;
+
+    // Keep an existing articleBody intact and only wrap a balanced block of divs.
+    $region = substr($html, $openAt, $end - $openAt);
+    preg_match_all('~<!--(?:(?!-->).)*-->|<(script|style|textarea)\b[^>]*>.*?</\1\s*>|</?div\b(?:"[^"]*"|\'[^\']*\'|[^\'">])*>~is',
+        $region, $tokens, PREG_OFFSET_CAPTURE);
+    $depth = 0;
+    $closeAt = $end;
+    $foundBodyEnd = false;
+    foreach ($tokens[0] as [$tag, $offset]) {
+        if (stripos($tag, '<div') === 0) $depth++;
+        elseif (stripos($tag, '</div') === 0 && --$depth < 0) {
+            if (!$insideBody) return null;
+            $closeAt = $openAt + $offset;
+            $foundBodyEnd = true;
+            break;
+        }
+    }
+    if ($insideBody ? !$foundBodyEnd : $depth !== 0) return null;
+
+    $eol = str_contains($html, "\r\n") ? "\r\n" : "\n";
+    $content = substr($html, $openAt, $closeAt - $openAt);
+    $endOfContent = $openAt + strlen(rtrim($content));
+    if ($endOfContent <= $openAt) return null;
+    $updated = substr_replace($html, $eol . '</div>', $endOfContent, 0);
+    return substr_replace($updated, '<div align="justify">' . $eol, $openAt, 0);
+}
+
 function date_duble_category_audit($base)
 {
     $results = [];
@@ -685,27 +792,23 @@ function date_duble_category_audit($base)
             $articlesByDate[date('Y-m-d', (int) $article['ts'])][] = basename($article['file']);
         }
         $english = [];
+        $roDates = [];
         foreach (glob($dir . '/*.htm*') ?: [] as $file) {
             $name = basename($file);
             if (!preg_match('~\.html?\z~i', $name) || !is_file($file)) continue;
             $html = @file_get_contents($file);
             if ($html === false) continue;
-            $kind = null;
-            if (strcasecmp($name, 'index.html') === 0) {
-                $kind = 'index';
-            } elseif (preg_match('~<h1\b[^>]*\sclass\s*=\s*["\'][^"\']*\bden_articol\b~i', $html)) {
-                $kind = 'article';
-            } elseif (preg_match('~<!--\s*ARTICOL\s+CATEGORIE\s+(?:START|FINAL)\s*-->|<span\b[^>]*\sclass\s*=\s*["\'][^"\']*\bden_articol\b[^>]*>\s*<a\b[^>]*\sclass\s*=\s*["\'][^"\']*\blinkMare\b~i', $html)) {
-                $kind = 'category';
-            } elseif (preg_match('~<!--\s*ARTICOL\s+(?:START|FINAL)\s*-->~i', $html)) {
-                $kind = 'article';
-            } elseif (preg_match('~<a\b[^>]*\sclass\s*=\s*["\'][^"\']*\blinkMare\b~i', $html)) {
-                $kind = 'category';
-            }
+            $kind = date_duble_page_kind($html, $name);
             if ($kind && ($errors = date_duble_page_layout_errors($html, $kind, $lang))) {
-                $layoutReports[] = ['path' => $lang . '/' . $name, 'kind' => $kind, 'errors' => $errors];
+                $aligned = date_duble_add_justify($html, $kind, $lang);
+                $layoutReports[] = ['path' => $lang . '/' . $name, 'kind' => $kind, 'errors' => $errors,
+                    'repairJustify' => $aligned !== null && $aligned !== $html];
             }
 
+            if ($lang === 'ro' && $kind === 'article') {
+                $date = date_duble_article_date($html);
+                if (!empty($date['key'])) $roDates[strtolower($name)] = $date;
+            }
             if ($lang !== 'en' || !preg_match('~^[a-z0-9][a-z0-9._-]*\.html?\z~i', $name)) continue;
             $date = date_duble_article_date($html);
             $reference = $date ? date_duble_ro_reference($base, $name, $html) : null;
@@ -716,7 +819,9 @@ function date_duble_category_audit($base)
         }
         $entries = [];
         $entriesByDate = [];
-        foreach (scan_category_links_cached($dir) as $category) {
+        $categories = scan_category_links_cached($dir);
+        $categories[] = ['file' => $dir . '/index.html', 'title' => ''];
+        foreach ($categories as $category) {
             $categoryName = basename($category['file']);
             if (date_duble_category_excluded($categoryName)) continue;
             $html = @file_get_contents($category['file']);
@@ -750,7 +855,11 @@ function date_duble_category_audit($base)
                 $entry['duplicateWith'] = array_values(array_unique($entry['duplicateWith']));
             }
             $reference = !$entry['missing'] ? ($english[$article] ?? null) : null;
-            if ($reference) {
+            if (isset($roDates[$article]) && $entry['date'] !== '' && $key !== $roDates[$article]['key']) {
+                $entry['reference'] = ['article' => $entry['article'], 'date' => $roDates[$article]['text'],
+                    'to' => $roDates[$article]['text']];
+                $entry['repair'] = true;
+            } elseif ($reference) {
                 $entry['reference'] = $reference;
                 if ($reference['articleDiffers'] || ($entry['date'] !== '' && ($key !== $reference['key'] || !$entry['englishMonth']))) {
                     $entry['repair'] = true;
@@ -769,6 +878,136 @@ function date_duble_category_audit($base)
         }
     }
     return ['entries' => $results, 'layoutReports' => $layoutReports];
+}
+
+function date_duble_write_changes($changes, $exclude, $checkSource = null)
+{
+    $busy = array_map('date_duble_normalize_path', $exclude);
+    foreach (array_keys($changes) as $file) {
+        if (in_array(date_duble_normalize_path($file), $busy, true)) throw new RuntimeException('Salvează întâi ' . basename($file) . '.');
+    }
+    // Pregatim backupurile si noile versiuni inainte de a inlocui primul fisier.
+    $staged = [];
+    $written = [];
+    try {
+        foreach ($changes as $file => [$before, $after]) {
+            if (@file_get_contents($file) !== $before) throw new RuntimeException('Fișierul s-a schimbat: ' . basename($file));
+            if (!create_pre_save_backup($file)) throw new RuntimeException('Nu pot crea backup pentru ' . basename($file) . '.');
+            $temp = tempnam(dirname($file), 'date-');
+            if ($temp === false) throw new RuntimeException('Nu pot pregăti salvarea pentru ' . basename($file) . '.');
+            $staged[$file] = $temp;
+            if (@file_put_contents($temp, $after) !== strlen($after)) throw new RuntimeException('Nu pot pregăti salvarea pentru ' . basename($file) . '.');
+        }
+        if ($checkSource) $checkSource();
+        foreach ($changes as $file => [$before, $after]) {
+            if (@file_get_contents($file) !== $before || !@rename($staged[$file], $file)) {
+                throw new RuntimeException('Nu pot salva ' . basename($file) . '. Apasă Reverifică.');
+            }
+            $written[] = $file;
+        }
+    } catch (Throwable $error) {
+        $notRestored = [];
+        foreach (array_reverse($written) as $file) {
+            [$before, $after] = $changes[$file];
+            if (@file_get_contents($file) !== $after || @file_put_contents($file, $before, LOCK_EX) !== strlen($before)) {
+                $notRestored[] = basename($file);
+            }
+        }
+        if ($notRestored) throw new RuntimeException($error->getMessage() . ' Verifică backupurile pentru ' . implode(', ', $notRestored) . '.');
+        throw $error;
+    } finally {
+        foreach ($staged as $temp) if (is_file($temp)) @unlink($temp);
+    }
+    return $written;
+}
+
+function date_duble_normalize_path($path)
+{
+    return strtolower(str_replace('\\', '/', realpath($path) ?: $path));
+}
+
+function date_duble_align_ro_list($html, $referenceFor)
+{
+    $updated = $html;
+    foreach (array_reverse(date_duble_category_entries($html, 'ro')) as $entry) {
+        if (!$entry['date']) continue;
+        $reference = $referenceFor($entry['article']);
+        if (!$reference || $entry['date']['key'] === $reference['key']) continue;
+        $date = $entry['date'];
+        $updated = substr_replace($updated, $reference['text'], $date['offset'], strlen($date['text']));
+    }
+    return $updated !== $html ? (sort_list_blocks_by_date_php($updated) ?? $updated) : $html;
+}
+
+function date_duble_ro_list_from_articles($html, $dir)
+{
+    $dates = [];
+    return date_duble_align_ro_list($html, static function ($name) use ($dir, &$dates) {
+        if (!array_key_exists($name, $dates)) {
+            $article = @file_get_contents($dir . '/' . $name);
+            $date = $article === false ? null : date_duble_article_date($article);
+            $dates[$name] = empty($date['key']) ? null : $date;
+        }
+        return $dates[$name];
+    });
+}
+
+function date_duble_repair_ro($base, $name, $reportedList, $exclude, $expectedDate)
+{
+    $dir = $base . '/ro';
+    $path = $dir . '/' . $name;
+    $source = @file_get_contents($path);
+    $reference = $source === false ? null : date_duble_article_date($source);
+    if (empty($reference['key']) || preg_replace('~\s+~', ' ', $reference['text']) !== preg_replace('~\s+~', ' ', $expectedDate)) {
+        throw new RuntimeException('Data din articolul RO s-a schimbat sau este invalidă. Apasă Reverifică.');
+    }
+    if (in_array(date_duble_normalize_path($path), array_map('date_duble_normalize_path', $exclude), true)) {
+        throw new RuntimeException('Salvează întâi ' . $name . '.');
+    }
+
+    $lists = ['index.html'];
+    $cellEnd = stripos($source, '</td', $reference['offset']);
+    if ($cellEnd !== false && preg_match('~<a\b[^>]*\shref\s*=\s*(["\'])(.*?)\1~is',
+        substr($source, $reference['offset'], $cellEnd - $reference['offset']), $anchor)) {
+        $category = date_duble_local_filename($anchor[2], 'ro');
+        if ($category !== null) $lists[] = $category;
+    }
+    if ($reportedList !== '') $lists[] = $reportedList;
+    $changes = [];
+    foreach (array_unique($lists) as $list) {
+        if (date_duble_category_excluded($list) || strcasecmp($list, $name) === 0) continue;
+        $target = $dir . '/' . $list;
+        $html = @file_get_contents($target);
+        if ($html === false) continue;
+        $updated = date_duble_align_ro_list($html, static fn($article) => strcasecmp($article, $name) === 0 ? $reference : null);
+        if ($updated !== $html) $changes[$target] = [$html, $updated];
+    }
+    $written = date_duble_write_changes($changes, $exclude, static function () use ($path, $source) {
+        if (@file_get_contents($path) !== $source) throw new RuntimeException('Articolul RO s-a schimbat. Apasă Reverifică.');
+    });
+    return ['ok' => true, 'date' => $reference['text'], 'files' => $written];
+}
+
+function date_duble_repair_layouts($base, $paths, $exclude)
+{
+    $written = [];
+    $errors = [];
+    foreach (array_unique($paths) as $relative) {
+        if (!preg_match('~^(ro|en)/([a-z0-9][a-z0-9._-]*\.html?)\z~i', $relative, $match)) continue;
+        $path = $base . '/' . $relative;
+        try {
+            $html = @file_get_contents($path);
+            if ($html === false) throw new RuntimeException('Fișierul nu poate fi citit.');
+            $kind = date_duble_page_kind($html, $match[2]);
+            $updated = $kind ? date_duble_add_justify($html, $kind, strtolower($match[1])) : null;
+            if ($updated === null) throw new RuntimeException('Structura s-a schimbat. Apasă Reverifică.');
+            if ($updated === $html) continue;
+            $written = array_merge($written, date_duble_write_changes([$path => [$html, $updated]], $exclude));
+        } catch (RuntimeException $error) {
+            $errors[$relative] = $error->getMessage();
+        }
+    }
+    return ['ok' => true, 'files' => $written, 'errors' => (object) $errors];
 }
 
 function date_duble_repair_english($base, $name, $exclude, $expectedRo, $expectedDate)
@@ -810,44 +1049,12 @@ function date_duble_repair_english($base, $name, $exclude, $expectedRo, $expecte
         }
         if ($updated !== $category) $changes[$categoryPath] = [$category, sort_list_blocks_by_date_php($updated) ?? $updated];
     }
-    foreach (array_keys($changes) as $file) {
-        if (in_array($normalize($file), $busy, true)) throw new RuntimeException('Salvează întâi ' . basename($file) . '.');
-    }
-    // Pregatim backupurile si noile versiuni inainte de a inlocui primul fisier.
-    $staged = [];
-    $written = [];
-    try {
-        foreach ($changes as $file => [$before, $after]) {
-            if (@file_get_contents($file) !== $before) throw new RuntimeException('Fișierul s-a schimbat: ' . basename($file));
-            if (!create_pre_save_backup($file)) throw new RuntimeException('Nu pot crea backup pentru ' . basename($file) . '.');
-            $temp = tempnam(dirname($file), 'date-');
-            if ($temp === false) throw new RuntimeException('Nu pot pregăti salvarea pentru ' . basename($file) . '.');
-            $staged[$file] = $temp;
-            if (@file_put_contents($temp, $after) !== strlen($after)) throw new RuntimeException('Nu pot pregăti salvarea pentru ' . basename($file) . '.');
-        }
+    $written = date_duble_write_changes($changes, $exclude, static function () use ($base, $name, $path, $reference, $to) {
         $fresh = date_duble_ro_reference($base, $name, (string) @file_get_contents($path));
         if (!$fresh || $fresh['article'] !== $reference['article'] || $fresh['to'] !== $to) {
             throw new RuntimeException('Referința RO s-a schimbat. Apasă Reverifică.');
         }
-        foreach ($changes as $file => [$before, $after]) {
-            if (@file_get_contents($file) !== $before || !@rename($staged[$file], $file)) {
-                throw new RuntimeException('Nu pot salva ' . basename($file) . '. Apasă Reverifică.');
-            }
-            $written[] = $file;
-        }
-    } catch (Throwable $error) {
-        $notRestored = [];
-        foreach (array_reverse($written) as $file) {
-            [$before, $after] = $changes[$file];
-            if (@file_get_contents($file) !== $after || @file_put_contents($file, $before, LOCK_EX) !== strlen($before)) {
-                $notRestored[] = basename($file);
-            }
-        }
-        if ($notRestored) throw new RuntimeException($error->getMessage() . ' Verifică backupurile pentru ' . implode(', ', $notRestored) . '.');
-        throw $error;
-    } finally {
-        foreach ($staged as $temp) if (is_file($temp)) @unlink($temp);
-    }
+    });
     @unlink(sys_get_temp_dir() . '/htmleditor_article_dates_v2_' . md5(strtolower($dir)) . '.json');
     return ['ok' => true, 'date' => $to, 'files' => $written];
 }
@@ -1320,6 +1527,153 @@ if (strpos($pathInfo, '/asset/') === 0) {
     exit;
 }
 
+function render_editor_preview($html, $baseUrl)
+{
+    // DOMContentLoaded notification script (our only injected script)
+    $domReadyScript = '<script>document.addEventListener("DOMContentLoaded",function(){'
+        . 'try{if(window.parent&&window.parent.__previewDOMReady)window.parent.__previewDOMReady(document);}catch(e){}'
+        . '});</script>';
+
+    $baseTag = '<base href="' . htmlspecialchars($baseUrl, ENT_QUOTES, 'UTF-8') . '">';
+
+    // ── STEP 1: Strip ALL JavaScript from the ENTIRE file first ──
+    // This neutralises scripts in both <head> and <body>, preventing
+    // JS-based redirects, hydration race-conditions, and runtime errors
+    // that can blank the design preview.
+    $html = preg_replace('/<script\b[^>]*>[\s\S]*?<\/script>/i', '', $html);
+    $html = preg_replace('/<script\b[^>]*\/>/i', '', $html);
+    // Strip <noscript> blocks (usually "enable JS" fallback messages)
+    $html = preg_replace('/<noscript\b[^>]*>[\s\S]*?<\/noscript>/i', '', $html);
+
+    // ── STEP 2: Collect stylesheets from the full (now script-free) HTML ──
+    $allStyles = '';
+    // <link rel="stylesheet"> – strip on* handlers, fix media="print" → "all",
+    // strip title attr (titled stylesheets are "preferred" and may not activate in blob context)
+    preg_match_all('/<link\b[^>]*\brel=["\']?stylesheet["\']?[^>]*\/?>/i', $html, $linkM);
+    if (!empty($linkM[0])) {
+        $cleanLinks = array_map(function ($tag) {
+            $tag = preg_replace('/\s+on\w+\s*=\s*(?:"[^"]*"|\'[^\']*\'|[^\s>]*)/i', '', $tag);
+            $tag = preg_replace('/\bmedia\s*=\s*["\']?\s*print\s*["\']?/i', 'media="all"', $tag);
+            $tag = preg_replace('/\s+title\s*=\s*(?:"[^"]*"|\'[^\']*\'|[^\s>]*)/i', '', $tag);
+            // A network stylesheet can arrive after the local preview is editable.
+            if (preg_match('~\shref\s*=\s*["\']?(?:https?:)?//~i', $tag)) {
+                $media = 'all';
+                $tag = preg_replace_callback('~\s+media\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s>]+))~i', function ($match) use (&$media) {
+                    $media = html_entity_decode($match[1] ?: (($match[2] ?? '') ?: ($match[3] ?? 'all')), ENT_QUOTES, 'UTF-8');
+                    return '';
+                }, $tag);
+                $attrs = ' media="print" data-preview-media="' . htmlspecialchars($media, ENT_QUOTES, 'UTF-8')
+                    . '" onload="this.media=this.dataset.previewMedia"';
+                $tag = preg_replace_callback('~\s*/?>$~', static fn() => $attrs . '>', $tag);
+            }
+            return $tag;
+        }, $linkM[0]);
+        $allStyles .= implode("\n", $cleanLinks) . "\n";
+    }
+
+    // <style> blocks from the entire page, re-packaged cleanly in <head>
+    preg_match_all('/<style\b[^>]*>([\s\S]*?)<\/style>/i', $html, $styleM);
+    foreach ($styleM[1] as $css) {
+        if (trim($css))
+            $allStyles .= "<style type=\"text/css\">\n" . $css . "\n</style>\n";
+    }
+
+    // <meta charset> și <meta viewport>: UTF-8 forțat doar unde e declarație de encoding (nu orice „charset=” din content).
+    $metaTags = '';
+    preg_match_all('/<meta\b(?=[^>]*(?:charset|viewport))[^>]*>/i', $html, $metaM);
+    if (!empty($metaM[0])) {
+        $metaLines = array_map(function ($tag) {
+            if (preg_match('/^\s*<meta\s+charset\b/i', $tag)) {
+                return '';
+            }
+            if (preg_match('/\bhttp-equiv\s*=\s*["\']?\s*Content-Type\s*["\']?/i', $tag)) {
+                return preg_replace('/(\bcharset\s*=\s*)[^"\';\s>]+/i', '${1}utf-8', $tag);
+            }
+            return $tag;
+        }, $metaM[0]);
+        $metaLines = array_values(array_filter($metaLines, function ($t) {
+            return $t !== '';
+        }));
+        $metaTags = '<meta charset="utf-8">' . "\n" . implode("\n", $metaLines) . "\n";
+    } else {
+        $metaTags = '<meta charset="utf-8">' . "\n";
+    }
+
+    // <title>
+    $titleTag = '';
+    if (preg_match('/<title\b[^>]*>[\s\S]*?<\/title>/i', $html, $titleM)) {
+        $titleTag = $titleM[0] . "\n";
+    }
+
+    // ── STEP 3: Extract and sanitise body content ──
+    // Find the real <body> tag by splitting into comment/non-comment sections,
+    // so that a commented-out body tag (<!-- <body ...> -->) is never matched.
+    $bodyTagEnd = false;
+    $bodyOpenTag = '<body>';
+    $htmlParts = preg_split('/(<!--(?:(?!-->)[\s\S])*-->)/U', $html, -1, PREG_SPLIT_DELIM_CAPTURE);
+    $cumOffset = 0;
+    foreach ($htmlParts as $pi => $part) {
+        if ($pi % 2 === 0 && $bodyTagEnd === false) { // non-comment section
+            if (preg_match('/<body\b[^>]*>/i', $part, $bm, PREG_OFFSET_CAPTURE)) {
+                $bodyTagEnd = $cumOffset + $bm[0][1] + strlen($bm[0][0]);
+                // Strip on* from the real <body> opening tag
+                $bodyOpenTag = preg_replace('/\s+on\w+\s*=\s*(?:"[^"]*"|\'[^\']*\'|[^\s>]*)/i', '', $bm[0][0]);
+            }
+        }
+        $cumOffset += strlen($part);
+    }
+    if ($bodyTagEnd !== false) {
+        $bodyClosePos = strripos($html, '</body>');
+        if ($bodyClosePos !== false && $bodyClosePos >= $bodyTagEnd) {
+            $bodyInner = substr($html, $bodyTagEnd, $bodyClosePos - $bodyTagEnd);
+
+            // Remove <style> from body (already collected into $allStyles above)
+            $bodyInner = preg_replace('/<style\b[^>]*>[\s\S]*?<\/style>/i', '', $bodyInner);
+
+            // Strip ALL on* event handler attributes from every element in body
+            $bodyInner = preg_replace('/\s+on\w+\s*=\s*(?:"[^"]*"|\'[^\']*\'|[^\s>]*)/i', '', $bodyInner);
+
+            // Neutralise javascript: URLs in href attributes
+            $bodyInner = preg_replace('/\bhref\s*=\s*["\']?\s*javascript\s*:[^"\'>\s]*/i', 'href="#"', $bodyInner);
+
+            // Normalise italic tags: păstrează mereu <em> / </em> în loc de <i> / </i>.
+            // Astfel, când înlocuiești doar textul în interior, numele tag-ului rămâne consecvent.
+            $bodyInner = preg_replace('/<\s*i(\b[^>]*)>/i', '<em$1>', $bodyInner);
+            $bodyInner = preg_replace('/<\s*\/\s*i\s*>/i', '</em>', $bodyInner);
+
+            // Override CSS — force ALL elements to be visible.
+            // Many modern pages hide content with CSS expecting JS hydration;
+            // since we strip all scripts we must override every level, not just body>*.
+            $editorOverrideCSS = "<style type=\"text/css\" id=\"editor-override\">\n"
+                . "html, body { visibility: visible !important; opacity: 1 !important; }\n"
+                . "body { display: block !important; }\n"
+                . "body * { visibility: visible !important; opacity: 1 !important;\n"
+                . "  animation: none !important; transition: none !important; }\n"
+                . "a img { cursor: pointer !important; }\n"
+                . "img { cursor: default !important; }\n"
+                . "a img { cursor: pointer !important; }\n"
+                . "#preloader, .preloader, #loader, .loader, #loader-fade,\n"
+                . ".loading-overlay, .page-loader, .loading-screen,\n"
+                . "#loading-overlay, #page-loading, .site-loader,\n"
+                . ".loader-container, .spinner, #spinner,\n"
+                . "[class*=\"preload\"], [id*=\"preload\"],\n"
+                . "[class*=\"page-load\"], [id*=\"page-load\"] {\n"
+                . "  display: none !important; }\n"
+                . "</style>\n";
+
+            $html = "<!DOCTYPE html>\n<html>\n<head>\n"
+                . $metaTags . $titleTag . $baseTag . "\n" . $domReadyScript . "\n" . $allStyles . $editorOverrideCSS
+                . "</head>\n" . $bodyOpenTag . $bodyInner . "</body>\n</html>";
+        } else {
+            $html = "<!DOCTYPE html>\n<html>\n<head>\n" . $metaTags . $baseTag . "\n" . $domReadyScript . "\n" . $allStyles . "</head>\n<body></body>\n</html>";
+        }
+    } else {
+        $html = "<!DOCTYPE html>\n<html>\n<head>\n" . $metaTags . $baseTag . "\n" . $domReadyScript . "\n" . $allStyles . "</head>\n<body></body>\n</html>";
+    }
+
+    return $html;
+}
+
 // --- API: preview (HTML) ---
 if (isset($_GET['action']) && $_GET['action'] === 'preview') {
     $file = isset($_GET['file']) ? $_GET['file'] : '';
@@ -1342,136 +1696,7 @@ if (isset($_GET['action']) && $_GET['action'] === 'preview') {
             echo '<!DOCTYPE html><html><body>Eroare: nu se poate citi fisierul</body></html>';
             exit;
         }
-        $baseTag = '<base href="' . htmlspecialchars($baseUrl, ENT_QUOTES, 'UTF-8') . '">';
-
-        // ── STEP 1: Strip ALL JavaScript from the ENTIRE file first ──
-        // This neutralises scripts in both <head> and <body>, preventing
-        // JS-based redirects, hydration race-conditions, and runtime errors
-        // that can blank the design preview.
-        $html = preg_replace('/<script\b[^>]*>[\s\S]*?<\/script>/i', '', $html);
-        $html = preg_replace('/<script\b[^>]*\/>/i', '', $html);
-        // Strip <noscript> blocks (usually "enable JS" fallback messages)
-        $html = preg_replace('/<noscript\b[^>]*>[\s\S]*?<\/noscript>/i', '', $html);
-
-        // ── STEP 2: Collect stylesheets from the full (now script-free) HTML ──
-        $allStyles = '';
-        // <link rel="stylesheet"> – strip on* handlers, fix media="print" → "all",
-        // strip title attr (titled stylesheets are "preferred" and may not activate in blob context)
-        preg_match_all('/<link\b[^>]*\brel=["\']?stylesheet["\']?[^>]*\/?>/i', $html, $linkM);
-        if (!empty($linkM[0])) {
-            $cleanLinks = array_map(function ($tag) {
-                $tag = preg_replace('/\s+on\w+\s*=\s*(?:"[^"]*"|\'[^\']*\'|[^\s>]*)/i', '', $tag);
-                $tag = preg_replace('/\bmedia\s*=\s*["\']?\s*print\s*["\']?/i', 'media="all"', $tag);
-                $tag = preg_replace('/\s+title\s*=\s*(?:"[^"]*"|\'[^\']*\'|[^\s>]*)/i', '', $tag);
-                return $tag;
-            }, $linkM[0]);
-            $allStyles .= implode("\n", $cleanLinks) . "\n";
-        }
-
-        // <style> blocks from the entire page, re-packaged cleanly in <head>
-        preg_match_all('/<style\b[^>]*>([\s\S]*?)<\/style>/i', $html, $styleM);
-        foreach ($styleM[1] as $css) {
-            if (trim($css))
-                $allStyles .= "<style type=\"text/css\">\n" . $css . "\n</style>\n";
-        }
-
-        // <meta charset> și <meta viewport>: UTF-8 forțat doar unde e declarație de encoding (nu orice „charset=” din content).
-        $metaTags = '';
-        preg_match_all('/<meta\b(?=[^>]*(?:charset|viewport))[^>]*>/i', $html, $metaM);
-        if (!empty($metaM[0])) {
-            $metaLines = array_map(function ($tag) {
-                if (preg_match('/^\s*<meta\s+charset\b/i', $tag)) {
-                    return '';
-                }
-                if (preg_match('/\bhttp-equiv\s*=\s*["\']?\s*Content-Type\s*["\']?/i', $tag)) {
-                    return preg_replace('/(\bcharset\s*=\s*)[^"\';\s>]+/i', '${1}utf-8', $tag);
-                }
-                return $tag;
-            }, $metaM[0]);
-            $metaLines = array_values(array_filter($metaLines, function ($t) {
-                return $t !== '';
-            }));
-            $metaTags = '<meta charset="utf-8">' . "\n" . implode("\n", $metaLines) . "\n";
-        } else {
-            $metaTags = '<meta charset="utf-8">' . "\n";
-        }
-
-        // <title>
-        $titleTag = '';
-        if (preg_match('/<title\b[^>]*>[\s\S]*?<\/title>/i', $html, $titleM)) {
-            $titleTag = $titleM[0] . "\n";
-        }
-
-        // ── STEP 3: Extract and sanitise body content ──
-        // Find the real <body> tag by splitting into comment/non-comment sections,
-        // so that a commented-out body tag (<!-- <body ...> -->) is never matched.
-        $bodyTagEnd = false;
-        $bodyOpenTag = '<body>';
-        $htmlParts = preg_split('/(<!--(?:(?!-->)[\s\S])*-->)/U', $html, -1, PREG_SPLIT_DELIM_CAPTURE);
-        $cumOffset = 0;
-        foreach ($htmlParts as $pi => $part) {
-            if ($pi % 2 === 0 && $bodyTagEnd === false) { // non-comment section
-                if (preg_match('/<body\b[^>]*>/i', $part, $bm, PREG_OFFSET_CAPTURE)) {
-                    $bodyTagEnd = $cumOffset + $bm[0][1] + strlen($bm[0][0]);
-                    // Strip on* from the real <body> opening tag
-                    $bodyOpenTag = preg_replace('/\s+on\w+\s*=\s*(?:"[^"]*"|\'[^\']*\'|[^\s>]*)/i', '', $bm[0][0]);
-                }
-            }
-            $cumOffset += strlen($part);
-        }
-        if ($bodyTagEnd !== false) {
-            $bodyClosePos = strripos($html, '</body>');
-            if ($bodyClosePos !== false && $bodyClosePos >= $bodyTagEnd) {
-                $bodyInner = substr($html, $bodyTagEnd, $bodyClosePos - $bodyTagEnd);
-
-                // Remove <style> from body (already collected into $allStyles above)
-                $bodyInner = preg_replace('/<style\b[^>]*>[\s\S]*?<\/style>/i', '', $bodyInner);
-
-                // Strip ALL on* event handler attributes from every element in body
-                $bodyInner = preg_replace('/\s+on\w+\s*=\s*(?:"[^"]*"|\'[^\']*\'|[^\s>]*)/i', '', $bodyInner);
-
-                // Neutralise javascript: URLs in href attributes
-                $bodyInner = preg_replace('/\bhref\s*=\s*["\']?\s*javascript\s*:[^"\'>\s]*/i', 'href="#"', $bodyInner);
-
-                // Normalise italic tags: păstrează mereu <em> / </em> în loc de <i> / </i>.
-                // Astfel, când înlocuiești doar textul în interior, numele tag-ului rămâne consecvent.
-                $bodyInner = preg_replace('/<\s*i(\b[^>]*)>/i', '<em$1>', $bodyInner);
-                $bodyInner = preg_replace('/<\s*\/\s*i\s*>/i', '</em>', $bodyInner);
-
-                // DOMContentLoaded notification script (our only injected script)
-                $domReadyScript = '<script>document.addEventListener("DOMContentLoaded",function(){'
-                    . 'try{if(window.parent&&window.parent.__previewDOMReady)window.parent.__previewDOMReady(window.location.href);}catch(e){}'
-                    . '});</script>';
-
-                // Override CSS — force ALL elements to be visible.
-                // Many modern pages hide content with CSS expecting JS hydration;
-                // since we strip all scripts we must override every level, not just body>*.
-                $editorOverrideCSS = "<style type=\"text/css\" id=\"editor-override\">\n"
-                    . "html, body { visibility: visible !important; opacity: 1 !important; }\n"
-                    . "body { display: block !important; }\n"
-                    . "body * { visibility: visible !important; opacity: 1 !important;\n"
-                    . "  animation: none !important; transition: none !important; }\n"
-                    . "a img { cursor: pointer !important; }\n"
-                    . "img { cursor: default !important; }\n"
-                    . "a img { cursor: pointer !important; }\n"
-                    . "#preloader, .preloader, #loader, .loader, #loader-fade,\n"
-                    . ".loading-overlay, .page-loader, .loading-screen,\n"
-                    . "#loading-overlay, #page-loading, .site-loader,\n"
-                    . ".loader-container, .spinner, #spinner,\n"
-                    . "[class*=\"preload\"], [id*=\"preload\"],\n"
-                    . "[class*=\"page-load\"], [id*=\"page-load\"] {\n"
-                    . "  display: none !important; }\n"
-                    . "</style>\n";
-
-                $html = "<!DOCTYPE html>\n<html>\n<head>\n"
-                    . $metaTags . $titleTag . $baseTag . "\n" . $domReadyScript . "\n" . $allStyles . $editorOverrideCSS
-                    . "</head>\n" . $bodyOpenTag . $bodyInner . "</body>\n</html>";
-            } else {
-                $html = "<!DOCTYPE html>\n<html>\n<head>\n" . $metaTags . $baseTag . "\n" . $allStyles . "</head>\n<body></body>\n</html>";
-            }
-        } else {
-            $html = "<!DOCTYPE html>\n<html>\n<head>\n" . $metaTags . $baseTag . "\n" . $allStyles . "</head>\n<body></body>\n</html>";
-        }
+        $html = render_editor_preview($html, $baseUrl);
 
         $ct = ($ext === 'css') ? 'text/css' : 'text/html';
         header("Content-Type: {$ct}; charset=utf-8");
@@ -1571,10 +1796,10 @@ if (isset($_GET['action'])) {
             exit;
         }
         @set_time_limit(600); ini_set('display_errors', '0');
-        $dir = 'E:/Carte/BB/17 - Site Leadership/alte/Ionel Balauta/Aryeht/Task 1 - Traduce tot site-ul/Doar Google Web/Andreea/Meditatii/Sedinta 13';
-        // EN și RO pornesc în paralel (fiecare ~2 s singur); apoi verific că fișierele din Principal 2022 chiar au fost rescrise.
+        $site = rtrim($ROOT, '/\\') . '/Principal 2022';
+        // EN și RO pornesc în paralel, înainte de verificarea și publicarea ambelor fluxuri.
         $python = 'C:/Users/necul/AppData/Local/Programs/Python/Python312/python.exe';
-        $targets = ['EN' => 'E:/Carte/BB/17 - Site Leadership/Principal 2022/en/rss.xml', 'RO' => 'E:/Carte/BB/17 - Site Leadership/Principal 2022/ro/rss.xml'];
+        $targets = ['EN' => $site . '/en/rss.xml', 'RO' => $site . '/ro/rss.xml'];
         $started = microtime(true);
         if ($stateFile) {
             register_shutdown_function(static function () use ($stateFile) { @unlink($stateFile); });
@@ -1594,7 +1819,7 @@ if (isset($_GET['action'])) {
             clearstatcache(true, $target);
             $before[$lang] = is_file($target) ? ['mtime' => filemtime($target), 'size' => filesize($target)] : null;
             $err = tempnam(sys_get_temp_dir(), 'rss');
-            $process = proc_open([$python, '-X', 'utf8', $dir . '/rss XML 2024 ' . $lang . '.py'], [0=>['pipe','r'],1=>['pipe','w'],2=>['file',$err,'a']], $pipes, $dir, null, ['bypass_shell'=>true]);
+            $process = proc_open([$python, '-X', 'utf8', __DIR__ . '/generate_rss.py', $site, strtolower($lang)], [0=>['pipe','r'],1=>['pipe','w'],2=>['file',$err,'a']], $pipes, __DIR__, null, ['bypass_shell'=>true]);
             if (!is_resource($process)) { echo json_encode(['ok'=>false,'error'=>'Nu pot porni RSS ' . $lang], JSON_UNESCAPED_UNICODE); exit; }
             fclose($pipes[0]);
             stream_set_blocking($pipes[1], false);
@@ -1636,6 +1861,7 @@ if (isset($_GET['action'])) {
             $xml = (string) file_get_contents($target);
             $lines[] = "$lang: " . str_replace('/', '\\', $target) . ' — rescris la ' . date('H:i:s', filemtime($target)) . ', ' . number_format(filesize($target) / 1024, 0) . ' KB, ' . substr_count($xml, '<item>') . ' articole'
                 . ($before[$lang] ? ' (înainte: ' . date('H:i:s', $before[$lang]['mtime']) . ', ' . number_format($before[$lang]['size'] / 1024, 0) . ' KB)' : '');
+            if (trim($job['log']) !== '') $lines[] = trim($job['log']);
         }
         // Apoi urcă ambele fluxuri pe FTP: ro -> /public_html/rss.xml, en -> /public_html/en/rss.xml (verificat)
         $ftpStart = microtime(true);
@@ -1986,7 +2212,7 @@ if (isset($_GET['action'])) {
         exit;
     }
 
-    if ($action === 'dateCategoryAudit' || $action === 'repairEnglishDate') {
+    if (in_array($action, ['dateCategoryAudit', 'repairEnglishDate', 'repairRoListDate', 'repairDateLayouts'], true)) {
         ini_set('display_errors', '0');
         @set_time_limit(300);
         $base = rtrim($ROOT, '/\\') . '/Principal';
@@ -1994,17 +2220,28 @@ if (isset($_GET['action'])) {
             if ($action === 'dateCategoryAudit') {
                 $result = ['ok' => true] + date_duble_category_audit($base);
             } else {
-                $name = (string) ($_POST['article'] ?? '');
-                if ($_SERVER['REQUEST_METHOD'] !== 'POST' || !preg_match('~^[a-z0-9][a-z0-9._-]*\.html?\z~i', $name)) {
-                    throw new RuntimeException('Numele articolului EN nu este valid.');
-                }
+                if ($_SERVER['REQUEST_METHOD'] !== 'POST') throw new RuntimeException('Cerere de reparare invalidă.');
                 $exclude = json_decode($_POST['exclude'] ?? '[]', true);
+                $exclude = is_array($exclude) ? array_filter($exclude, 'is_string') : [];
                 $lock = @fopen(sys_get_temp_dir() . '/htmleditor-date-repair.lock', 'c');
-                if (!$lock) throw new RuntimeException('Nu pot porni repararea datei.');
+                if (!$lock) throw new RuntimeException('Nu pot porni repararea.');
                 try {
-                    if (!flock($lock, LOCK_EX)) throw new RuntimeException('Nu pot porni repararea datei.');
-                    $result = date_duble_repair_english($base, $name, is_array($exclude) ? array_filter($exclude, 'is_string') : [],
-                        (string) ($_POST['roArticle'] ?? ''), (string) ($_POST['date'] ?? ''));
+                    if (!flock($lock, LOCK_EX)) throw new RuntimeException('Nu pot porni repararea.');
+                    if ($action === 'repairDateLayouts') {
+                        $paths = json_decode($_POST['files'] ?? '[]', true);
+                        $result = date_duble_repair_layouts($base, is_array($paths) ? array_filter($paths, 'is_string') : [], $exclude);
+                    } else {
+                        $name = (string) ($_POST['article'] ?? '');
+                        $list = (string) ($_POST['category'] ?? '');
+                        $date = (string) ($_POST['date'] ?? '');
+                        $filename = '~^[a-z0-9][a-z0-9._-]*\.html?\z~i';
+                        if (!preg_match($filename, $name) || ($list !== '' && !preg_match($filename, $list))) {
+                            throw new RuntimeException('Numele articolului sau al categoriei nu este valid.');
+                        }
+                        $result = $action === 'repairRoListDate'
+                            ? date_duble_repair_ro($base, $name, $list, $exclude, $date)
+                            : date_duble_repair_english($base, $name, $exclude, (string) ($_POST['roArticle'] ?? ''), $date);
+                    }
                 } finally {
                     fclose($lock);
                 }
@@ -2072,9 +2309,10 @@ if (isset($_GET['action'])) {
     // Butonul „Translate”: ruleaza „TRADUCE TOT - automat.py”, care gaseste articolele din ro/ netraduse in en/,
     // le traduce si le duce prin Pasul 0-5 pana in c:\Folder1\fisiere_html.
     //   translateSiteCheck  (GET)  -> lista articolelor netraduse (nu modifica nimic)
+    //   translateSiteCleanup (POST) -> șterge imediat fișierele HTML confirmate din folderele de lucru
     //   translateSiteStart  (POST) -> porneste scriptul in fundal; scrie in jurnalul de mai jos
     //   translateSiteStatus (GET)  -> continutul jurnalului + daca s-a terminat
-    if (in_array($action, ['translateSiteCheck', 'translateSiteStart', 'translateSiteStatus'], true)) {
+    if (in_array($action, ['translateSiteFolders', 'translateSiteCleanup', 'translateSiteCheck', 'translateSiteStart', 'translateSiteStatus'], true)) {
         // Keep PHP diagnostics out of the JSON response; preserve them in the server log.
         ini_set('display_errors', '0');
         $translateBufferLevel = ob_get_level();
@@ -2109,15 +2347,94 @@ if (isset($_GET['action'])) {
             exit;
         }
 
+        $readPending = static function () {
+            $path = __DIR__ . '/translation-publication.json';
+            if (!is_file($path)) return null;
+            $state = json_decode(file_get_contents($path), true, 512, JSON_THROW_ON_ERROR);
+            if (!is_array($state)) throw new RuntimeException('Nu pot citi starea publicării.');
+            if (!empty($state['complete'])) return null;
+            $files = $state['articles'] ?? null;
+            if (!is_array($files) || !$files) throw new RuntimeException('Lipsește lista articolelor pentru publicarea neterminată.');
+            return ['files' => $files, 'resume' => true];
+        };
+
+        if ($action === 'translateSiteFolders') {
+            try {
+                $running = $isRunning();
+                $folders = [];
+                if (!$running) {
+                    if ($readPending() === null) {
+                        foreach (['fisiere_html', 'fisiere_gata'] as $name) {
+                            $dir = 'C:/Folder1/' . $name;
+                            if (!is_dir($dir)) continue;
+                            foreach (new DirectoryIterator($dir) as $entry) {
+                                if ($entry->isLink() || !$entry->isFile() || !preg_match('/\.html?$/i', $entry->getFilename())) continue;
+                                $hash = hash_file('sha256', $entry->getPathname());
+                                if ($hash === false) throw new RuntimeException('Nu pot verifica fișierul ' . $entry->getFilename());
+                                $folders[$name][$entry->getFilename()] = $hash;
+                            }
+                        }
+                    }
+                }
+                echo json_encode(['ok' => true, 'running' => $running, 'folders' => (object) $folders], JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR);
+            } catch (Throwable $e) {
+                echo json_encode(['ok' => false, 'error' => $e->getMessage()], JSON_UNESCAPED_UNICODE);
+            }
+            exit;
+        }
+
+        if ($action === 'translateSiteCleanup') {
+            try {
+                if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST' || ($_SERVER['CONTENT_TYPE'] ?? '') !== 'application/json') {
+                    throw new RuntimeException('Cerere de ștergere invalidă.');
+                }
+                if ($isRunning()) throw new RuntimeException('Traducerea rulează deja.');
+
+                $approval = json_decode(file_get_contents('php://input'), false, 512, JSON_THROW_ON_ERROR);
+                if (!is_object($approval) || !get_object_vars($approval)) {
+                    throw new RuntimeException('Lista de fișiere confirmate pentru ștergere lipsește.');
+                }
+                $input = json_encode($approval, JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR);
+                $process = proc_open(
+                    [$python, '-X', 'utf8', __DIR__ . '/publish_translation.py', '--cleanup-work-files'],
+                    [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['redirect', 1]],
+                    $pipes,
+                    __DIR__,
+                    null,
+                    ['bypass_shell' => true]
+                );
+                if (!is_resource($process)) throw new RuntimeException('Nu pot porni ștergerea fișierelor HTML.');
+                fwrite($pipes[0], $input);
+                fclose($pipes[0]);
+                $output = stream_get_contents($pipes[1]);
+                fclose($pipes[1]);
+                $code = proc_close($process);
+                $result = json_decode($output, true);
+                if (!is_array($result) || ($code !== 0 && empty($result['error']))) {
+                    throw new RuntimeException('Ștergerea fișierelor HTML a fost întreruptă. Apasă Translate pentru o nouă verificare.');
+                }
+                echo json_encode($result, JSON_UNESCAPED_UNICODE);
+            } catch (Throwable $e) {
+                echo json_encode(['ok' => false, 'error' => $e->getMessage()], JSON_UNESCAPED_UNICODE);
+            }
+            exit;
+        }
+
         if ($action === 'translateSiteCheck') {
             @set_time_limit(120);
             try {
-                require_once __DIR__ . '/translation-cache.php';
-                // Always scan the current RO files. A saved publication may belong to an older
-                // run and must never replace the current list of untranslated articles.
-                $result = translation_cache_step(max(0, (int) ($_GET['cursor'] ?? 0)));
-                $result['running'] = $isRunning();
-                echo json_encode($result, JSON_UNESCAPED_UNICODE);
+                $running = $isRunning();
+                $job = ['files' => [], 'resume' => false];
+                if (!$running) {
+                    $pending = $readPending();
+                    if ($pending !== null) {
+                        $job = $pending;
+                    } else {
+                        $latest = latest_untranslated_article($ROOT . 'Principal');
+                        if ($latest !== null) $job['files'] = [$latest];
+                    }
+                }
+                echo json_encode(['ok' => true, 'running' => $running] + $job, JSON_UNESCAPED_UNICODE);
             } catch (Throwable $e) {
                 echo json_encode(['ok' => false, 'error' => $e->getMessage()], JSON_UNESCAPED_UNICODE);
             }
@@ -2136,6 +2453,17 @@ if (isset($_GET['action'])) {
             })));
             if (!$requestedFiles) {
                 echo json_encode(['ok' => false, 'error' => 'Lista articolelor confirmate lipseste. Refa verificarea Translate.'], JSON_UNESCAPED_UNICODE);
+                exit;
+            }
+            try {
+                $pending = $readPending();
+                $resume = ($_POST['resume'] ?? '') === '1';
+                $expectedFiles = $pending['files'] ?? [latest_untranslated_article($ROOT . 'Principal')];
+                if ($resume !== ($pending['resume'] ?? false) || $requestedFiles !== $expectedFiles) {
+                    throw new RuntimeException('Rularea disponibilă s-a schimbat după verificare. Apasă din nou Translate.');
+                }
+            } catch (Throwable $e) {
+                echo json_encode(['ok' => false, 'error' => $e->getMessage()], JSON_UNESCAPED_UNICODE);
                 exit;
             }
             $requestPath = __DIR__ . '/translation-request.json';
@@ -2401,7 +2729,12 @@ if (isset($_GET['action'])) {
             echo json_encode(['ok' => false, 'error' => 'Nu se poate citi fisierul']);
             exit;
         }
-        echo json_encode(['ok' => true, 'file' => $full, 'content' => $txt, 'revision' => $revision], JSON_UNESCAPED_UNICODE);
+        $result = ['ok' => true, 'file' => $full, 'content' => $txt, 'revision' => $revision];
+        if (($_GET['withPreview'] ?? '') === '1' && (preg_match('/\.html?$/i', $full) || basename($full) === 'model-new')) {
+            $dir = str_replace("\\", "/", dirname($full));
+            $result['preview'] = render_editor_preview($txt, '/htmleditor/index.php/asset/' . $dir . '/');
+        }
+        echo json_encode($result, JSON_UNESCAPED_UNICODE);
         exit;
     }
 
@@ -2546,6 +2879,17 @@ if (isset($_GET['action'])) {
             }
         }
 
+        $listDatesSynced = false;
+        if (in_array($extSave, ['html', 'htm'], true)
+            && date_duble_normalize_path($dir) === date_duble_normalize_path(rtrim($ROOT, '/\\') . '/Principal/ro')
+            && !date_duble_category_excluded(basename($full))) {
+            $kind = date_duble_page_kind($content, basename($full));
+            if ($kind === 'category' || $kind === 'index') {
+                $aligned = date_duble_ro_list_from_articles($content, $dir);
+                $listDatesSynced = $aligned !== $content;
+                $content = $aligned;
+            }
+        }
         $indexLang = homepage_index_language($full, $ROOT);
         if ($indexLang !== null) {
             $result = save_homepage_index($full, $indexLang, $content, (string) ($_POST['revision'] ?? ''), ($_POST['indexInsert'] ?? '') === '1');
@@ -2568,7 +2912,7 @@ if (isset($_GET['action'])) {
             'file' => $full,
             'metaSynced' => $metaSynced,
             'backup' => $backupPath ? str_replace('\\', '/', $backupPath) : null
-        ]);
+        ] + ($listDatesSynced ? ['content' => $content] : []), JSON_INVALID_UTF8_SUBSTITUTE);
         exit;
     }
 
@@ -2742,9 +3086,7 @@ if (isset($_GET['action'])) {
     <meta name="theme-color" content="#252633">
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-title" content="HTML Editor">
-    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/codemirror.min.css">
-    <link rel="stylesheet"
-        href="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/theme/material-darker.min.css">
+    <link rel="stylesheet" href="vendor/codemirror/codemirror.css">
     <style>
         * {
             box-sizing: border-box;
@@ -3108,6 +3450,20 @@ if (isset($_GET['action'])) {
 
         .viewmode-tabs button+button {
             border-left: 1px solid #4b5563
+        }
+
+        .viewmode-tabs button.btn-paragraph-pin {
+            background: #dc2626;
+            color: #fff;
+            font-weight: 700
+        }
+
+        .viewmode-tabs button.btn-paragraph-pin:hover {
+            background: #b91c1c
+        }
+
+        .viewmode-tabs button.btn-paragraph-pin:focus {
+            outline: none
         }
 
         .split.mode-code .preview-pane {
@@ -3801,7 +4157,28 @@ if (isset($_GET['action'])) {
             .ro-en-check-spinner { animation: none; }
         }
     </style>
-    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
+    <style>
+        .fas { display:inline-block; font-style:normal; font-weight:700; line-height:1 }
+        .fa-file-code::before { content:"‹›" }
+        .fa-envelope::before { content:"✉" }
+        .fa-rss::before { content:"◔" }
+        .fa-language::before { content:"A↔" }
+        .fa-calendar-times::before { content:"▣" }
+        .fa-link::before { content:"↔" }
+        .fa-xmark::before { content:"×" }
+        .fa-exclamation-triangle::before { content:"⚠" }
+        .fa-sync-alt::before { content:"↻" }
+        .cm-s-material-darker.CodeMirror { background:#212121;color:#eeffff }
+        .cm-s-material-darker .CodeMirror-gutters { background:#212121;border:0;color:#545454 }
+        .cm-s-material-darker .CodeMirror-linenumber { color:#8a8a8a }
+        .cm-s-material-darker .CodeMirror-cursor { border-left-color:#ffcc00 }
+        .cm-s-material-darker span.cm-comment { color:#8a8a8a }
+        .cm-s-material-darker span.cm-tag,.cm-s-material-darker span.cm-keyword { color:#c792ea }
+        .cm-s-material-darker span.cm-attribute,.cm-s-material-darker span.cm-def { color:#82aaff }
+        .cm-s-material-darker span.cm-string { color:#c3e88d }
+        .cm-s-material-darker span.cm-atom,.cm-s-material-darker span.cm-number { color:#f78c6c }
+        .cm-s-material-darker span.cm-meta,.cm-s-material-darker span.cm-operator { color:#89ddff }
+    </style>
 </head>
 
 <body>
@@ -3918,7 +4295,7 @@ if (isset($_GET['action'])) {
                 <button class="btn" id="btnLinkDuble" onclick="runLinkDuplicateCheck()"
                     title="Arată articolele care apar de 2+ ori în paginile de categorie din ro/ sau en/"
                     style="background:#7c3aed;color:#fff;border-color:#6d28d9"><i class="fas fa-link"></i> Link-Duble</button>
-                <button class="btn btn-primary" onclick="openNewFromModel()" title="Deschide model.html">NEW</button>
+                <button class="btn btn-primary" onclick="openNewFromModel()" title="Deschide modelul. Schimbă titlul și linkul canonical înainte de salvare.">NEW</button>
                 <button class="btn btn-ghost" onclick="continueToEditor()">Continua la editor</button>
             </div>
         </div>
@@ -4006,6 +4383,9 @@ if (isset($_GET['action'])) {
                         title="Italic (&lt;em&gt;) pe selecția din Design (ca butonul I de jos)">I</button>
                     <button type="button" id="btnQuickUnderline" class="btn btn-ghost"
                         title="Underline (&lt;u&gt;) pe selectia din Design">U</button>
+                    <button type="button" id="btnParagraphPin" class="btn-paragraph-pin"
+                        onmousedown="event.preventDefault()" onclick="toggleParagraphPin(this)"
+                        title="Pin paragraph to corespondent paragraph: pune un stegulet pe paragraful cu cursorul si pe paragraful corespondent din fisierul ro/en (din FLAGS). Inca un click il scoate.">Pin</button>
                 </div>
                 <div class="viewmode-tabs" style="margin-left:12px">
                     <button type="button" id="btnBrowserTab" onclick="toggleBrowserPanel()"
@@ -4045,7 +4425,7 @@ if (isset($_GET['action'])) {
                 <div class="preview-pane">
                     <div class="preview-header">
                         <div>Design / Preview</div>
-                        <button class="btn btn-ghost" onclick="updatePreview()">Reincarca preview</button>
+                        <button class="btn btn-ghost" onclick="reloadDesignPreview()">Reincarca preview</button>
                     </div>
                     <iframe id="preview"
                         sandbox="allow-same-origin allow-scripts allow-forms allow-popups allow-pointer-lock allow-modals"></iframe>
@@ -4105,11 +4485,10 @@ if (isset($_GET['action'])) {
         </div>
     </div>
 
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/codemirror.min.js"></script>
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/mode/htmlmixed/htmlmixed.min.js"></script>
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/mode/css/css.min.js"></script>
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/mode/javascript/javascript.min.js"></script>
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/mode/php/php.min.js"></script>
+    <script src="vendor/codemirror/codemirror.js"></script>
+    <script src="vendor/codemirror/xml.js"></script>
+    <script src="vendor/codemirror/javascript.js"></script>
+    <script src="vendor/codemirror/modes.js"></script>
     <script>
         let editor;
         let currentFile = null;
@@ -4354,7 +4733,11 @@ if (isset($_GET['action'])) {
         let liveH1TitleSyncTimer = null;
         function scheduleLiveH1TitleSync() {
             clearTimeout(liveH1TitleSyncTimer);
-            liveH1TitleSyncTimer = setTimeout(runLiveH1TitleSync, 300);
+            const tab = editorTab();
+            liveH1TitleSyncTimer = setTimeout(() => {
+                if (editorTab() === tab) runLiveH1TitleSync();
+                else liveH1TitleSyncTimer = null;
+            }, 300);
         }
 
         function runLiveH1TitleSync() {
@@ -4388,45 +4771,73 @@ if (isset($_GET['action'])) {
             }
         }
 
-        const postponedChecks = new Map();
-        function validationGraceRemaining() {
-            const opened = tabs.filter(t => t.type !== 'browser' && (t.filePath || t.fileName));
-            return opened.length ? Math.max(0, ...opened.map(t => (t.validationOpenedAt || 0) + 120000 - Date.now())) : 0;
+        const AUTOMATIC_NOTICE_GAP = 120000;
+        const AUTOMATIC_NOTICE_PAUSED = 'automatic-notice-paused';
+        const automaticNotices = new Map();
+        let automaticNoticesReady = false;
+        let activeAutomaticNotice = null;
+        let lastAutomaticNoticeAt = -Infinity;
+        let filesOpening = 0;
+
+        function automaticNoticeIdle() {
+            const overlay = document.getElementById('startOverlay');
+            return automaticNoticesReady && !filesOpening && !tabs.length && !isDirty && overlay && overlay.style.display !== 'none';
         }
-        function postponeValidation(key, callback) {
-            if (!validationGraceRemaining()) return false;
-            postponedChecks.set(key, callback);
-            return true;
+
+        function queueAutomaticNotice(key, present) {
+            automaticNotices.set(key, present);
+            flushAutomaticNotices();
         }
-        setInterval(() => {
-            if (validationGraceRemaining()) return;
-            const pending = [...postponedChecks.values()]; postponedChecks.clear();
-            pending.forEach(callback => Promise.resolve().then(callback).catch(console.error));
-        }, 1000);
+
+        function flushAutomaticNotices() {
+            if (activeAutomaticNotice) {
+                const { key, element } = activeAutomaticNotice;
+                const modal = element instanceof HTMLDialogElement;
+                if (!element.isConnected || (modal ? !element.open : element.style.display === 'none')) {
+                    activeAutomaticNotice = null;
+                } else if (!automaticNoticeIdle()) {
+                    activeAutomaticNotice = null;
+                    const display = element.style.display;
+                    if (modal) element.close(AUTOMATIC_NOTICE_PAUSED);
+                    else element.style.display = 'none';
+                    if (!automaticNotices.has(key)) {
+                        automaticNotices.set(key, () => {
+                            if (!element.isConnected) return;
+                            if (modal) {
+                                element.returnValue = '';
+                                element.showModal();
+                            } else element.style.display = display;
+                            return element;
+                        });
+                    }
+                }
+            }
+            if (!automaticNotices.size || activeAutomaticNotice || !automaticNoticeIdle() || document.hidden
+                || performance.now() - lastAutomaticNoticeAt < AUTOMATIC_NOTICE_GAP) return;
+            if (document.querySelector('dialog[open], #errorPopup.visible, #dateDuplicatesDialog, #linkDuplicatesDialog, #emailConfirmDialog, #translateConfirmDialog')
+                || emailConsoleIsVisible()) return;
+
+            for (const [key, present] of automaticNotices) {
+                automaticNotices.delete(key);
+                try {
+                    const element = present();
+                    if (element) {
+                        activeAutomaticNotice = { key, element };
+                        lastAutomaticNoticeAt = performance.now();
+                        return;
+                    }
+                } catch (error) { console.error(error); }
+            }
+        }
+
+        setInterval(flushAutomaticNotices, 500);
+
         function createTabState(opts) {
             opts = opts || {};
-            if (opts.type !== 'browser') {
-                // Existing automatic notices should also leave room for the new article.
-                setTimeout(() => {
-                    if (!validationGraceRemaining()) return;
-                    for (const id of ['linkDuplicatesDialog', 'categoryPairReport']) {
-                        const notice = document.getElementById(id);
-                        if (notice) {
-                            if (id === 'categoryPairReport') {
-                                localStorage.removeItem('categoryPairLastReport');
-                                postponeValidation('category-pairs', () => syncCategoryPairs());
-                            }
-                            if (id === 'linkDuplicatesDialog') postponeValidation('links', () => runLinkDuplicateCheck());
-                            notice.remove();
-                        }
-                    }
-                }, 0);
-            }
             tabIdCounter++;
             var _oc = (opts.originalContent || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
             return {
                 id: tabIdCounter,
-                validationOpenedAt: Date.now(),
                 type: opts.type || 'file',       // 'file' or 'browser'
                 browserUrl: opts.browserUrl || null,
                 browserWindowRef: null,           // window.open() reference
@@ -4505,6 +4916,7 @@ if (isset($_GET['action'])) {
         var _dragTabId = null;
 
         function renderTabs() {
+            flushAutomaticNotices();
             var bar = document.getElementById('tabBar');
             if (!bar) return;
             var existing = bar.querySelectorAll('.editor-tab:not(.tab-new)');
@@ -4588,6 +5000,10 @@ if (isset($_GET['action'])) {
             if (label && label.textContent !== text) label.textContent = text;
         }
 
+        function editorTab() {
+            return tabs.find(tab => tab.id === activeTabId && tab.type !== 'browser');
+        }
+
         function saveCurrentTabState() {
             if (!activeTabId) return;
             var tab = null;
@@ -4595,6 +5011,7 @@ if (isset($_GET['action'])) {
             if (!tab || !editor) return;
             // Browser tabs don't have CodeMirror state to save
             if (tab.type === 'browser') return;
+            flushPendingDesignSync(true);
             tab.editorContent = editor.getValue();
             tab.cursorPos = editor.getCursor();
             tab.scrollInfo = editor.getScrollInfo();
@@ -4649,7 +5066,7 @@ if (isset($_GET['action'])) {
             designRedoStack = tab.designRedoStack.slice();
             lastDesignSnapshot = tab.lastDesignSnapshot;
             designCleanBodyHtml = tab.designCleanBodyHtml;
-            designCleanCode = (tab.designCleanCode != null) ? tab.designCleanCode : (editor ? editor.getValue() : null);
+            designCleanCode = tab.designCleanCode ?? tab.originalContent;
 
             // Suppress change-triggered preview updates during restore
             isSyncFromDesign = true;
@@ -4674,9 +5091,7 @@ if (isset($_GET['action'])) {
             // Reload preview (restore iframe scroll via _pendingPreviewScroll)
             clearTimeout(previewDebounceTimer);
             previewDebounceTimer = null;
-            if (tab.previewScroll) {
-                _pendingPreviewScroll = { x: tab.previewScroll.x, y: tab.previewScroll.y };
-            }
+            _pendingPreviewScroll = tab.previewScroll ?? null;
             updatePreview();
 
             // Restore scroll AFTER everything has settled
@@ -4684,11 +5099,12 @@ if (isset($_GET['action'])) {
             var savedScroll = tab.scrollInfo;
             if (savedScroll) {
                 setTimeout(function() {
+                    if (tab.id !== activeTabId) return;
                     editor.refresh();
                     editor.scrollTo(savedScroll.left, savedScroll.top);
                     // Double-check: sometimes first scrollTo is eaten by pending layout
                     requestAnimationFrame(function() {
-                        editor.scrollTo(savedScroll.left, savedScroll.top);
+                        if (tab.id === activeTabId) editor.scrollTo(savedScroll.left, savedScroll.top);
                     });
                 }, 50);
             }
@@ -4696,7 +5112,6 @@ if (isset($_GET['action'])) {
 
         function switchToTab(tabId) {
             if (tabId === activeTabId) return;
-            if (typeof flushPendingDesignSync === 'function') flushPendingDesignSync(true);
             // Deactivate CROP and SELECT modes when switching tabs
             if (typeof deactivateSasa === 'function') deactivateSasa();
             if (typeof deactivateCrop === 'function' && typeof cropHighlightActive !== 'undefined' && cropHighlightActive) deactivateCrop();
@@ -4757,11 +5172,6 @@ if (isset($_GET['action'])) {
             var tab = null, idx = -1;
             for (var i = 0; i < tabs.length; i++) { if (tabs[i].id === tabId) { tab = tabs[i]; idx = i; break; } }
             if (!tab) return;
-            if (tab.type !== 'browser' && !await checkArticleIdentity(tab, true)) return;
-            idx = tabs.findIndex(t => t.id === tabId);
-            if (idx < 0) return;
-            scheduleRecentArticlesCheck();
-
             // Browser tabs: close popup window, no save prompt needed
             if (tab.type === 'browser') {
                 if (tab.browserWindowRef && !tab.browserWindowRef.closed) {
@@ -4795,6 +5205,7 @@ if (isset($_GET['action'])) {
                 return;
             }
 
+            if (tabId === activeTabId) saveCurrentTabState();
             var tabDirty = (tabId === activeTabId) ? isDirty : tab.isDirty;
             var skipReconcileCategoryOnClose = false;
             var htmlForCategorySync = tab.editorContent;
@@ -4803,7 +5214,7 @@ if (isset($_GET['action'])) {
                 if (choice === 'cancel') return;
                 if (choice === 'save') {
                     if (tabId !== activeTabId) switchToTab(tabId);
-                    await saveFile();
+                    if (!await saveFile() || tab.isDirty) return;
                     skipReconcileCategoryOnClose = true;
                 } else {
                     htmlForCategorySync = tab.originalContent;
@@ -4812,13 +5223,9 @@ if (isset($_GET['action'])) {
             if (tab.type !== 'browser' && tab.filePath && !skipReconcileCategoryOnClose) {
                 var fpl = String(tab.filePath).toLowerCase();
                 if ((fpl.endsWith('.html') || fpl.endsWith('.htm')) && typeof reconcileLinkedCategoryTeaserWithArticle === 'function') {
-                    var _prevEc = tab.editorContent;
-                    tab.editorContent = htmlForCategorySync;
-                    if (typeof refreshTabLinkedCategory === 'function') refreshTabLinkedCategory(tab);
                     try {
                         await reconcileLinkedCategoryTeaserWithArticle(tab, htmlForCategorySync, { context: 'close', silent: true });
                     } catch (eCatClose) { console.error(eCatClose); }
-                    tab.editorContent = _prevEc;
                 }
             }
 
@@ -4868,7 +5275,6 @@ if (isset($_GET['action'])) {
         }
 
         function onNewTabClick() {
-            scheduleRecentArticlesCheck();
             saveCurrentTabState();
             if (typeof deactivateSasa === 'function') deactivateSasa();
             if (typeof deactivateCrop === 'function' && cropHighlightActive) deactivateCrop();
@@ -5021,7 +5427,7 @@ if (isset($_GET['action'])) {
                     // Only restore backups that still differ from the real file on disk.
                     tab.isDirty = true;
                     tabs.push(tab);
-                    setTimeout(() => checkArticleIdentity(tab), 0);
+                    setTimeout(() => repairOpenedArticleIdentity(tab), 0);
                     scheduleRecentArticlesCheck();
                     keptBackups.push(makeTabBackup(tab));
                     consumedIndexes.push(i);
@@ -5031,8 +5437,10 @@ if (isset($_GET['action'])) {
                     return consumedIndexes.indexOf(idx) === -1 && _b.ownerId !== _backupOwnerId;
                 });
                 if (restored > 0) {
-                    activeTabId = tabs[0].id;
-                    restoreTabState(tabs[0]);
+                    if (activeTabId === null) {
+                        activeTabId = tabs[0].id;
+                        restoreTabState(tabs[0]);
+                    }
                     renderTabs();
                     hideOverlay();
                     // (backup restored silently — dirty star on tab is enough indication)
@@ -5048,8 +5456,7 @@ if (isset($_GET['action'])) {
         // ===== END MULTI-TAB SYSTEM =====
 
         function getDesignBodyHtml() {
-            const iframe = document.getElementById('preview');
-            const doc = iframe && iframe.contentDocument;
+            const doc = ownedDesignDocument();
             if (!doc || !doc.body) return null;
             // Strip CROP highlight styles before reading so snapshots are always clean
             if (cropHighlightActive) {
@@ -5800,8 +6207,7 @@ if (isset($_GET['action'])) {
                 browserUrl: BROWSER_DEFAULT_URL
             });
             tabs.push(tab);
-                    setTimeout(() => checkArticleIdentity(tab), 0);
-                    scheduleRecentArticlesCheck();
+            scheduleRecentArticlesCheck();
             activeTabId = tab.id;
             // Show browser panel
             var splitContainer = document.getElementById('splitContainer');
@@ -6146,12 +6552,7 @@ if (isset($_GET['action'])) {
         }
 
         function flushHomepageIndexNotices() {
-            if (tabs.some(tab => {
-                const name = tab.filePath || tab.fileName;
-                return tab.type !== 'browser' && (!name || /\.html?$/i.test(name) || isTemplatePath(name));
-            }) || document.querySelector('dialog[open]')) return;
-
-            if (homepageIndexStartup === 'pending') {
+            if (homepageIndexStartup === 'pending' && automaticNoticeIdle()) {
                 homepageIndexStartup = 'checking';
                 fetch('?action=trimHomepageIndexes', { method: 'POST' })
                     .then(async response => {
@@ -6161,15 +6562,24 @@ if (isset($_GET['action'])) {
                         if (data.errors.length) homepageIndexNotices.push({ error: data.errors.join('\n') });
                         persistHomepageIndexNotices();
                     })
-                    .catch(error => toast(error.message))
+                    .catch(error => {
+                        homepageIndexNotices.push({ error: error.message });
+                        persistHomepageIndexNotices();
+                    })
                     .finally(() => {
                         homepageIndexStartup = 'done';
                         flushHomepageIndexNotices();
                     });
                 return;
             }
-            if (homepageIndexStartup !== 'done' || !homepageIndexNotices.length) return;
+            if (homepageIndexStartup === 'done' && homepageIndexNotices.length
+                && activeAutomaticNotice?.key !== 'homepage-index') {
+                queueAutomaticNotice('homepage-index', showHomepageIndexNotice);
+            }
+        }
 
+        function showHomepageIndexNotice() {
+            if (!homepageIndexNotices.length) return;
             const dialog = document.getElementById('homepageIndexNotice');
             const list = document.getElementById('homepageIndexNoticeList');
             const shown = homepageIndexNotices.length;
@@ -6187,12 +6597,16 @@ if (isset($_GET['action'])) {
                 item.textContent = lines.join('\n');
                 list.appendChild(item);
             }
-            dialog.addEventListener('close', () => {
+            dialog.onclose = () => {
+                if (dialog.returnValue === AUTOMATIC_NOTICE_PAUSED) return;
                 homepageIndexNotices.splice(0, shown);
                 persistHomepageIndexNotices();
+                dialog.onclose = null;
                 flushHomepageIndexNotices();
-            }, { once: true });
+            };
+            dialog.returnValue = '';
             dialog.showModal();
+            return dialog;
         }
 
         function getToIndexPathForFile(filePath) {
@@ -6736,17 +7150,16 @@ if (isset($_GET['action'])) {
         async function reconcileLinkedCategoryTeaserWithArticle(articleTab, articleHtml, opts) {
             opts = opts || {};
             if (!articleTab || articleTab.type === 'browser') return;
-            refreshTabLinkedCategory(articleTab);
-            const catPath = articleTab.linkedCategoryPath;
-            const aKey = articleTab.linkedArticleKey;
-            if (!catPath || !aKey) return;
+            const linked = resolveArticleLinkedCategory(articleTab.filePath, articleHtml);
+            if (!linked) return;
+            const { categoryPath: catPath, articleKey: aKey } = linked;
             const articleDesc = getCategorySyncDescriptionFromArticleHtml(articleHtml);
             const builtArticleBlock = buildCategoryBlockFromArticleHtml(articleHtml);
             const articleBlock = builtArticleBlock && builtArticleBlock.ok ? builtArticleBlock.block : '';
             const apiBase = window.location.pathname.replace(/[#?].*$/, '');
 
             async function syncListPageAtPath(listPath, isCategoryFile) {
-                if (!listPath) return;
+                if (!listPath || dateRepairUnsavedPaths().some(path => normPathLoose(path) === normPathLoose(listPath))) return;
                 try {
                     const res = await fetch(apiBase + '?action=load&file=' + encodeURIComponent(listPath));
                     const data = await res.json();
@@ -6785,6 +7198,7 @@ if (isset($_GET['action'])) {
                     const body = new URLSearchParams();
                     body.append('file', listPath);
                     body.append('content', rep.html);
+                    if (data.revision) body.append('revision', data.revision);
                     const resSave = await fetch(apiBase + '?action=save', { method: 'POST', body: body });
                     const saveData = await resSave.json();
                     if (!saveData.ok) {
@@ -6801,19 +7215,7 @@ if (isset($_GET['action'])) {
                                 : 'Pagina categorie a fost aliniată la articol.';
                         toast(msg);
                     }
-                    var t = findTabByPath(listPath);
-                    if (t) {
-                        t.editorContent = rep.html;
-                        t.originalContent = rep.html;
-                        t.originalContentNorm = normalizeHtmlForCompare(rep.html);
-                        t.isDirty = false;
-                        if (t.id === activeTabId && editor) {
-                            isSyncFromDesign = true;
-                            editor.setValue(rep.html);
-                            isSyncFromDesign = false;
-                        }
-                        updateTabPresentation(t);
-                    }
+                    await dateSyncRefreshTab(listPath);
                 } catch (err) {
                     console.error(err);
                     if (isCategoryFile && !opts.silent) {
@@ -6867,7 +7269,7 @@ if (isset($_GET['action'])) {
             const idxPath = getToIndexPathForFile(filePath);
 
             async function mergeIntoFile(targetPath, mergerFn) {
-                if (!targetPath) return;
+                if (!targetPath || dateRepairUnsavedPaths().some(path => normPathLoose(path) === normPathLoose(targetPath))) return;
                 try {
                     const resLoad = await fetch(apiBase + '?action=load&file=' + encodeURIComponent(targetPath));
                     const loadData = await resLoad.json();
@@ -6883,20 +7285,7 @@ if (isset($_GET['action'])) {
                     if (!saved.ok) return;
                     queueHomepageIndexNotice(saved.indexUpdate);
 
-                    const savedHtml = saved.content ?? merged.html;
-                    var t = findTabByPath(targetPath);
-                    if (t) {
-                        t.editorContent = savedHtml;
-                        t.originalContent = savedHtml;
-                        t.originalContentNorm = normalizeHtmlForCompare(savedHtml);
-                        t.isDirty = false;
-                        if (t.id === activeTabId && editor) {
-                            isSyncFromDesign = true;
-                            editor.setValue(savedHtml);
-                            isSyncFromDesign = false;
-                        }
-                        updateTabPresentation(t);
-                    }
+                    await dateSyncRefreshTab(targetPath);
                 } catch (e) {
                     console.error(e);
                 }
@@ -6948,6 +7337,7 @@ if (isset($_GET['action'])) {
 
         async function syncListDatesToArticlesAfterSave(listPath, oldHtml, newHtml) {
             if (!listPath || !oldHtml || !newHtml || !isHtmlCategoryListingPage(newHtml)) return;
+            if (/\/principal\/ro\/[^/]+$/i.test(dateDupNormPath(listPath))) return;
             const before = listDateMap(oldHtml);
             const after = listDateMap(newHtml);
             const changes = [];
@@ -7047,9 +7437,12 @@ if (isset($_GET['action'])) {
         // Fișierul a fost schimbat pe disc: dacă e deschis într-un tab nemodificat, îl reîncarcă
         async function dateSyncRefreshTab(path) {
             const t = findTabByPath(path);
-            if (t && !t.isDirty) {
+            if (t && !t.saving && !dateRepairUnsavedPaths().some(file => normPathLoose(file) === normPathLoose(path))) {
+                const previousContent = t.originalContent;
                 const html = await dateSyncLoad(path);
-                if (html !== null) {
+                if (html !== null && html !== previousContent && findTabByPath(path) === t
+                    && !t.saving && t.originalContent === previousContent
+                    && !dateRepairUnsavedPaths().some(file => normPathLoose(file) === normPathLoose(path))) {
                     t.editorContent = html;
                     t.originalContent = html;
                     t.originalContentNorm = normalizeHtmlForCompare(html);
@@ -7275,11 +7668,16 @@ if (isset($_GET['action'])) {
 
         // ── Verificare in fundal: cele mai noi 2 articole (dupa data din pagina, ro/ si en/)
         //    exista in pagina lor de categorie si in index.html? Daca nu, apare un anunt.
-        //    Ruleaza la pornire, la deschiderea/inchiderea unei pagini, dupa Save, ADD-CAT si To-INDEX.
+        //    Afiseaza anuntul doar pe ecranul de pornire, cand nu exista taburi deschise.
         var RECENT_ARTICLES_TO_CHECK = 2;
         var recentArticlesTimer = null, recentArticlesRunning = false, recentArticlesPending = false;
         function scheduleRecentArticlesCheck(delay) {
             clearTimeout(recentArticlesTimer);
+            if (!automaticNoticeIdle()) {
+                automaticNotices.delete('recent-articles');
+                document.getElementById('recentArticlesNotice')?.remove();
+                return;
+            }
             recentArticlesTimer = setTimeout(checkRecentArticlesInLists, delay == null ? 1500 : delay);
         }
         async function recentArticlesLoad(path) {
@@ -7297,6 +7695,7 @@ if (isset($_GET['action'])) {
             return String(p || '').replace(/\\/g, '/').split('/').slice(-2).join('/');
         }
         async function checkRecentArticlesInLists() {
+            if (!automaticNoticeIdle()) return;
             if (recentArticlesRunning) { recentArticlesPending = true; return; }
             recentArticlesRunning = true;
             const problems = [];
@@ -7338,12 +7737,18 @@ if (isset($_GET['action'])) {
             } finally {
                 recentArticlesRunning = false;
             }
-            showRecentArticlesNotice(problems);
+            if (automaticNoticeIdle()) {
+                if (problems.length && activeAutomaticNotice?.key !== 'recent-articles') {
+                    queueAutomaticNotice('recent-articles', () => showRecentArticlesNotice(problems));
+                } else if (!problems.length) {
+                    automaticNotices.delete('recent-articles');
+                    document.getElementById('recentArticlesNotice')?.remove();
+                }
+            }
             if (recentArticlesPending) { recentArticlesPending = false; scheduleRecentArticlesCheck(500); }
         }
         function showRecentArticlesNotice(problems) {
             let box = document.getElementById('recentArticlesNotice');
-            if (!problems.length) { if (box) box.remove(); return; }
             if (!box) {
                 box = document.createElement('div');
                 box.id = 'recentArticlesNotice';
@@ -7398,6 +7803,7 @@ if (isset($_GET['action'])) {
             hint.style.cssText = 'color:#9ca3af;font-size:13px;margin-top:6px';
             hint.textContent = 'Deschide articolul și apasă ADD-CAT / To-INDEX (sau salvează-l).';
             box.appendChild(hint);
+            return box;
         }
         document.addEventListener('click', function (e) {
             const b = e.target && e.target.closest ? e.target.closest('#btnAddCat, #btnToIndex') : null;
@@ -7668,11 +8074,13 @@ if (isset($_GET['action'])) {
                 toast('Niciun link dublu în paginile de categorie din ro/ și en/.');
                 return;
             }
-            showDateDuplicatesDialog(sections, null, {
+            const showReport = () => showDateDuplicatesDialog(sections, null, {
                 id: 'linkDuplicatesDialog',
                 title: n => 'Linkuri duble în categorii (' + n + ' ' + (n === 1 ? 'articol' : 'articole') + ')',
                 recheck: runLinkDuplicateCheck
             });
+            if (automaticNoticeIdle()) showReport();
+            else queueAutomaticNotice('link-duplicates', showReport);
         }
 
         async function openDateDuplicatesFromStart() {
@@ -7716,10 +8124,12 @@ if (isset($_GET['action'])) {
                 const pageLayoutReports = layoutReports.filter(report => report.kind !== 'index');
                 logDateDupGroups(sections);
                 if (sections.length || categoryAudit.entries.length || indexReports.length || pageLayoutReports.length) {
-                    showDateDuplicatesDialog(sections, null, {
+                    const showReport = () => showDateDuplicatesDialog(sections, null, {
                         title: () => 'Date-Duble · Articole, categorii și index',
-                        entries: categoryAudit.entries, indexReports, pageLayoutReports
+                        entries: categoryAudit.entries, indexReports, pageLayoutReports, layoutReports
                     });
+                    if (automaticNoticeIdle()) showReport();
+                    else queueAutomaticNotice('date-duplicates', showReport);
                 } else {
                     closeDateDuplicatesDialog('all');
                     toast('Verificarea datelor și a intrărilor din categorii nu a găsit probleme.');
@@ -7819,6 +8229,64 @@ if (isset($_GET['action'])) {
             }
         }
 
+        function dateRepairUnsavedPaths() {
+            return tabs.filter(tab => tab.saving || tab.isDirty || (tab.id === activeTabId && editor
+                && normalizeHtmlForSyncCompare(editor.getValue()) !== normalizeHtmlForSyncCompare(tab.originalContent)))
+                .map(tab => tab.filePath).filter(Boolean);
+        }
+
+        async function requestDateRepair(action, fields) {
+            const body = new URLSearchParams({ ...fields, exclude: JSON.stringify(dateRepairUnsavedPaths()) });
+            const response = await fetch('?action=' + action, { method: 'POST', body });
+            const result = await response.json();
+            if (!response.ok || !result.ok) throw new Error(result.error || ('HTTP ' + response.status));
+            await Promise.all(result.files.map(dateSyncRefreshTab));
+            return result;
+        }
+
+        async function syncRoDateToLists(path, html) {
+            if (!/\/principal\/ro\/[^/]+\.html?$/i.test(dateDupNormPath(path))) return [];
+            const date = dateDupParseArticleDate(html);
+            if (!date) return [];
+            const result = await requestDateRepair('repairRoListDate', {
+                article: dateDupNormPath(path).split('/').pop(), date: date.text
+            });
+            return result.files;
+        }
+
+        function appendDateLayoutRepair(body, reports, box) {
+            const paths = reports.filter(report => report.repairJustify).map(report => report.path);
+            if (!paths.length) return;
+            const controls = document.createElement('div');
+            controls.style.cssText = 'margin:14px 0;padding:12px;background:#151c29;border-radius:8px';
+            const button = document.createElement('button');
+            button.className = 'btn';
+            button.type = 'button';
+            button.style.cssText = 'background:#166534;color:#fff';
+            button.textContent = 'Repară alinierea HTML (' + paths.length + ')';
+            const status = document.createElement('div');
+            status.style.cssText = 'margin-top:5px;white-space:pre-line;overflow-wrap:anywhere';
+            controls.append(button, status);
+            body.appendChild(controls);
+            button.onclick = async () => {
+                button.disabled = true;
+                status.textContent = 'Se repară…';
+                try {
+                    const result = await requestDateRepair('repairDateLayouts', { files: JSON.stringify(paths) });
+                    const errors = Object.entries(result.errors);
+                    status.textContent = ['Fișiere reparate: ' + result.files.length,
+                        ...errors.map(([path, message]) => path + ' · ' + message)].join('\n');
+                    if (!errors.length && box.isConnected) {
+                        toast('Alinierea HTML a fost reparată în ' + result.files.length + ' fișiere.');
+                        await openDateDuplicatesFromStart();
+                    }
+                } catch (error) {
+                    status.textContent = error.message;
+                    button.disabled = false;
+                }
+            };
+        }
+
         function appendDateCategoryCards(body, entries, box) {
             if (!entries.length) return;
             const heading = document.createElement('div');
@@ -7840,7 +8308,7 @@ if (isset($_GET['action'])) {
                     card.appendChild(row);
                 };
                 const articlePath = entry.lang + '/' + entry.article;
-                if (entry.category) line('Categorie · ' + entry.lang + '/' + entry.category, '#93c5fd');
+                if (entry.category) line((entry.category === 'index.html' ? 'Index · ' : 'Categorie · ') + entry.lang + '/' + entry.category, '#93c5fd');
                 line(entry.missing ? 'Fișier lipsă · ' + articlePath : articlePath, entry.missing ? '#fca5a5' : '#93c5fd');
                 if (entry.articleTitle) line(entry.articleTitle);
                 if (entry.date) line((entry.category ? 'Data din categorie · ' : 'Data din articol · ') + entry.date);
@@ -7849,7 +8317,7 @@ if (isset($_GET['action'])) {
                     const ro = entry.reference;
                     if (entry.category && ro.articleDiffers) line('Data din articolul EN · ' + ro.articleDate, '#fbbf24');
                     line('Referința RO · ro/' + ro.article + ' · ' + ro.date, '#93c5fd');
-                    if (entry.repair) line('Data care va fi scrisă în EN · ' + ro.to, '#86efac');
+                    if (entry.repair) line((entry.lang === 'ro' ? 'Data corectă în listă · ' : 'Data care va fi scrisă în EN · ') + ro.to, '#86efac');
                     else line('Data EN corespunde referinței din RO.', '#86efac');
                 } else if (entry.lang === 'en' && !entry.missing) {
                     line('Verifică legăturile reciproce din FLAGS și data articolului RO.', '#fbbf24');
@@ -7864,32 +8332,26 @@ if (isset($_GET['action'])) {
                     status.style.marginLeft = '8px';
                     action.onclick = () => entry.missing
                         ? deleteMissingCategoryEntry(entry, action, status, box)
-                        : repairEnglishDateFromReport(entry, action, status, box);
+                        : repairDateFromReport(entry, action, status, box);
                     card.append(action, status);
                 }
                 body.appendChild(card);
             }
         }
 
-        async function repairEnglishDateFromReport(entry, button, status, box) {
+        async function repairDateFromReport(entry, button, status, box) {
             button.disabled = true;
             status.textContent = 'Se repară…';
             status.style.color = '#cbd5e1';
             try {
-                const unsaved = tabs.filter(tab => tab.isDirty || (tab.id === activeTabId && editor
-                    && normalizeHtmlForSyncCompare(editor.getValue()) !== normalizeHtmlForSyncCompare(tab.originalContent)))
-                    .map(tab => tab.filePath).filter(Boolean);
-                const body = new URLSearchParams({
-                    article: entry.article, roArticle: entry.reference.article, date: entry.reference.to, exclude: JSON.stringify(unsaved)
+                const isRo = entry.lang === 'ro';
+                const result = await requestDateRepair(isRo ? 'repairRoListDate' : 'repairEnglishDate', {
+                    article: entry.article, category: entry.category || '', roArticle: entry.reference.article, date: entry.reference.to
                 });
-                const response = await fetch('?action=repairEnglishDate', { method: 'POST', body });
-                const result = await response.json();
-                if (!response.ok || !result.ok) throw new Error(result.error || ('HTTP ' + response.status));
                 button.textContent = 'Reparat';
-                status.textContent = 'Data EN · ' + result.date;
+                status.textContent = 'Data sincronizată · ' + result.date;
                 status.style.color = '#86efac';
-                await Promise.all(result.files.map(dateSyncRefreshTab));
-                if (result.files.length) toast('Data EN a fost sincronizată după articolul RO.');
+                if (result.files.length) toast('Data a fost copiată din articolul RO.');
                 if (box.isConnected) await openDateDuplicatesFromStart();
             } catch (error) {
                 button.disabled = false;
@@ -7997,11 +8459,18 @@ if (isset($_GET['action'])) {
             const cat = String(catLink || '').split('#')[0].split('?')[0].split('/').pop();
             appendCheckLog(['REPARAT    [Dată duplicată] ' + name + ': ' + String(oldDate || '?').replace(/^On\s+/i, '') + ' → '
                 + newDate.replace(/^On\s+/i, '') + ' (din fereastra Date duplicate)']);
-            if (cat && await dateSyncReplace(dir + '/' + cat, 'list', name, newDate, oldDate)) done.push(cat);
-            if (await dateSyncReplace(dir + '/index.html', 'list', name, newDate, oldDate)) done.push('index.html');
-            if (/\/ro$/i.test(dir)) {
+            if (/\/principal\/ro$/i.test(dateDupNormPath(dir))) {
                 const html = await dateSyncLoad(path);
-                if (html !== null) { try { await syncDateToEnglishCounterpart(path, html); } catch (e) { console.error(e); } }
+                if (html !== null) {
+                    try {
+                        const files = await syncRoDateToLists(path, html);
+                        done.push(...files.map(file => file.replace(/\\/g, '/').split('/').pop()));
+                        await syncDateToEnglishCounterpart(path, html);
+                    } catch (e) { console.error(e); }
+                }
+            } else {
+                if (cat && await dateSyncReplace(dir + '/' + cat, 'list', name, newDate, oldDate)) done.push(cat);
+                if (await dateSyncReplace(dir + '/index.html', 'list', name, newDate, oldDate)) done.push('index.html');
             }
             toast('Data ' + newDate.replace(/^On\s+/i, '') + ' a fost scrisă în: ' + done.join(', ') + '.');
             return true;
@@ -8031,25 +8500,12 @@ if (isset($_GET['action'])) {
         function closeDateDuplicatesDialog(which) {
             if (which !== 'file') { const a = document.getElementById('dateDuplicatesDialog'); if (a) a.remove(); }
             if (which !== 'all') { const f = document.getElementById('dateDupFileDialog'); if (f) f.remove(); }
-            flushPendingCategoryPairReport();
-        }
-
-        function flushPendingCategoryPairReport() {
-            const pending = window.pendingStartupCategoryPairReport;
-            if (!pending || document.getElementById('dateDuplicatesDialog') || document.getElementById('dateDupFileDialog')) return;
-            window.pendingStartupCategoryPairReport = null;
-            if (window.pendingCategoryPairObserver) {
-                window.pendingCategoryPairObserver.disconnect();
-                window.pendingCategoryPairObserver = null;
-            }
-            setTimeout(() => presentCategoryPairReport(pending.result, pending.force), 0);
+            flushAutomaticNotices();
         }
 
         // opts (opțional): { id, title, recheck } — folosit și de fereastra Link-Duble
         function showDateDuplicatesDialog(sections, currentPath, opts) {
             opts = opts || {};
-            if (opts.id === 'linkDuplicatesDialog'
-                && postponeValidation('date-dialog-links', runLinkDuplicateCheck)) return;
             const boxId = opts.id || (currentPath ? 'dateDupFileDialog' : 'dateDuplicatesDialog');
             let box = document.getElementById(boxId);
             const keepPos = box ? { left: box.style.left, top: box.style.top } : null;
@@ -8096,7 +8552,7 @@ if (isset($_GET['action'])) {
             close.textContent = opts.entries ? 'Close' : '×';
             close.title = 'Închide';
             close.style.cssText = 'padding:2px 10px;font-size:16px';
-            close.onclick = () => { box.remove(); flushPendingCategoryPairReport(); };
+            close.onclick = () => { box.remove(); flushAutomaticNotices(); };
             head.appendChild(recheck);
             head.appendChild(close);
             box.appendChild(head);
@@ -8195,8 +8651,7 @@ if (isset($_GET['action'])) {
                         link.style.cssText = 'color:' + color + ';font-weight:600;text-decoration:underline;cursor:pointer';
                         link.onclick = e => {
                             e.preventDefault();
-                            window._dateDupOpeningFromList = true; // lista mare rămâne deschisă
-                            Promise.resolve(openFile(f.file)).finally(() => { window._dateDupOpeningFromList = false; });
+                            openFile(f.file);
                         };
                         row.appendChild(link);
                         const info = document.createElement('span');
@@ -8268,6 +8723,7 @@ if (isset($_GET['action'])) {
                 });
             });
             if (opts.entries) appendDateCategoryCards(body, opts.entries, box);
+            if (opts.layoutReports) appendDateLayoutRepair(body, opts.layoutReports, box);
             if (opts.indexReports) appendDateIndexCards(body, opts.indexReports);
             if (opts.pageLayoutReports) appendDateLayoutCards(body, opts.pageLayoutReports);
             box.appendChild(body);
@@ -8347,6 +8803,7 @@ if (isset($_GET['action'])) {
                 window.addEventListener('mousemove', move);
                 window.addEventListener('mouseup', up);
             });
+            return box;
         }
 
         // La pornire: verificare completă imediat (scanarea vine din cache, durează ~1 s)
@@ -8407,7 +8864,7 @@ if (isset($_GET['action'])) {
             if (changed) writePendingRoTranslations(pending);
             return pending;
         }
-        function schedulePendingRoTranslationReview() {
+        function schedulePendingRoTranslationReview(minimumDelay = 0) {
             clearTimeout(window.pendingRoTranslationReviewTimer);
             if (!window.articleStartupChecksReady) {
                 window.pendingRoTranslationReviewTimer = setTimeout(schedulePendingRoTranslationReview, 1000);
@@ -8419,6 +8876,10 @@ if (isset($_GET['action'])) {
             if (!times.length) return;
             const dueAt = Math.min(...times);
             window.pendingRoTranslationReviewTimer = setTimeout(async () => {
+                if (!automaticNoticeIdle()) {
+                    schedulePendingRoTranslationReview(AUTOMATIC_NOTICE_GAP);
+                    return;
+                }
                 await refreshPendingRoTranslations();
                 const latest = readPendingRoTranslations();
                 const now = Date.now();
@@ -8428,12 +8889,12 @@ if (isset($_GET['action'])) {
                         dueMissing = true;
                     }
                 }
-                if (dueMissing) {
+                if (dueMissing && automaticNoticeIdle() && !automaticNotices.has('category-pairs')) {
                     try { await syncCategoryPairs([], true); }
-                    catch (error) { showEmailConsole('Verificarea versiunii EN - eroare', error.message, '#f87171'); }
+                    catch (error) { queueAutomaticConsole('Verificarea versiunii EN', 'Verificarea versiunii EN – eroare', error.message, '#f87171'); }
                 }
-                schedulePendingRoTranslationReview();
-            }, Math.max(0, dueAt - Date.now()));
+                schedulePendingRoTranslationReview(dueMissing ? AUTOMATIC_NOTICE_GAP : 0);
+            }, Math.max(minimumDelay, dueAt - Date.now()));
         }
 
         async function scanAndRepairNewArticleIdentities() {
@@ -8457,50 +8918,50 @@ if (isset($_GET['action'])) {
             return { count: repaired, files: repairedFiles };
         }
 
-        function showNewArticleIdentityNotice(files) {
-            const names = (files || []).map(file => String(file).replace(/\\/g, '/').split('/').pop());
-            if (!names.length) return Promise.resolve();
-            return new Promise(resolve => {
-                const dialog = document.createElement('dialog');
-                dialog.id = 'newArticleIdentityNotice';
-                dialog.style.cssText = 'width:min(560px,calc(100vw - 32px));border:1px solid #4b6b91;border-radius:14px;padding:0;background:#202532;color:#f1f5f9;box-shadow:0 20px 60px #0009;font:16px/1.55 system-ui';
-                const heading = document.createElement('h2');
-                heading.textContent = names.length === 1 ? 'Articol nou găsit' : 'Articole noi găsite';
-                heading.style.cssText = 'margin:0;padding:18px 22px;border-bottom:1px solid #374151;font-size:19px';
-                const body = document.createElement('div');
-                body.style.cssText = 'padding:20px 22px;color:#e5e7eb';
-                const message = document.createElement('p');
-                message.style.margin = '0';
-                message.textContent = (names.length === 1
-                    ? 'Articolul nou „' + names[0] + '” a fost găsit'
-                    : 'Articolele noi „' + names.join('”, „') + '” au fost găsite')
-                    + ' și s-au făcut înlocuirile pentru canonical și flags.';
-                body.appendChild(message);
-                const actions = document.createElement('div');
-                actions.style.cssText = 'display:flex;justify-content:flex-end;gap:10px;padding:0 22px 18px';
-                let finished = false;
-                const finish = () => {
-                    if (finished) return;
-                    finished = true;
-                    if (dialog.open) dialog.close();
-                    dialog.remove();
-                    resolve();
-                };
-                for (const label of ['OK', 'Close']) {
-                    const button = document.createElement('button');
-                    button.type = 'button';
-                    button.textContent = label;
-                    button.style.cssText = 'min-width:86px;padding:8px 16px;border:1px solid #536480;border-radius:8px;background:' + (label === 'OK' ? '#166534' : '#30394b') + ';color:#fff;font:600 14px system-ui;cursor:pointer';
-                    button.addEventListener('click', finish);
-                    actions.appendChild(button);
-                }
-                dialog.addEventListener('cancel', event => { event.preventDefault(); finish(); });
-                dialog.addEventListener('close', finish, { once: true });
-                dialog.append(heading, body, actions);
-                document.body.appendChild(dialog);
-                dialog.showModal();
-                actions.querySelector('button').focus();
+        const newArticleNoticeFiles = new Set();
+
+        function queueNewArticleIdentityNotice(files) {
+            for (const file of files) newArticleNoticeFiles.add(file);
+            queueAutomaticNotice('new-article', () => {
+                const names = [...newArticleNoticeFiles].map(file => shortName(file));
+                newArticleNoticeFiles.clear();
+                if (names.length) return showNewArticleIdentityNotice(names);
             });
+        }
+
+        function showNewArticleIdentityNotice(names) {
+            const dialog = document.createElement('dialog');
+            dialog.id = 'newArticleIdentityNotice';
+            dialog.style.cssText = 'width:min(560px,calc(100vw - 32px));border:1px solid #4b6b91;border-radius:14px;padding:0;background:#202532;color:#f1f5f9;box-shadow:0 20px 60px #0009;font:16px/1.55 system-ui';
+            const heading = document.createElement('h2');
+            heading.textContent = names.length === 1 ? 'Articol nou găsit' : 'Articole noi găsite';
+            heading.style.cssText = 'margin:0;padding:18px 22px;border-bottom:1px solid #374151;font-size:19px';
+            const body = document.createElement('div');
+            body.style.cssText = 'padding:20px 22px;color:#e5e7eb';
+            const message = document.createElement('p');
+            message.style.margin = '0';
+            message.textContent = (names.length === 1
+                ? 'Articolul nou „' + names[0] + '” a fost găsit'
+                : 'Articolele noi „' + names.join('”, „') + '” au fost găsite')
+                + ' și s-au făcut înlocuirile pentru canonical și flags.';
+            body.appendChild(message);
+            const actions = document.createElement('div');
+            actions.style.cssText = 'display:flex;justify-content:flex-end;gap:10px;padding:0 22px 18px';
+            const finish = () => { dialog.close(); dialog.remove(); };
+            for (const label of ['OK', 'Close']) {
+                const button = document.createElement('button');
+                button.type = 'button';
+                button.textContent = label;
+                button.style.cssText = 'min-width:86px;padding:8px 16px;border:1px solid #536480;border-radius:8px;background:' + (label === 'OK' ? '#166534' : '#30394b') + ';color:#fff;font:600 14px system-ui;cursor:pointer';
+                button.addEventListener('click', finish);
+                actions.appendChild(button);
+            }
+            dialog.addEventListener('cancel', event => { event.preventDefault(); finish(); });
+            dialog.append(heading, body, actions);
+            document.body.appendChild(dialog);
+            dialog.showModal();
+            actions.querySelector('button').focus();
+            return dialog;
         }
 
         const roEnCheckMessages = new Map();
@@ -8511,7 +8972,7 @@ if (isset($_GET['action'])) {
             const label = document.getElementById('roEnCheckLoaderMessage');
             const update = () => {
                 const active = Array.from(roEnCheckMessages.values());
-                loader.hidden = !active.length;
+                loader.hidden = !active.length || !automaticNoticeIdle();
                 label.textContent = active[active.length - 1] || '';
             };
             roEnCheckMessages.set(token, message);
@@ -8523,19 +8984,21 @@ if (isset($_GET['action'])) {
         }
 
         async function runHtmlInvisibleCharacterCheck() {
-            const finishLoading = beginRoEnCheck('Verific caracterele invizibile în fișierele RO și EN…');
             let scan;
             try {
                 const response = await fetch('?action=scanHtmlLineEndings', { cache: 'no-store' });
                 scan = await response.json();
                 if (!response.ok || !scan.ok) throw new Error(scan.error || 'Scanarea a eșuat.');
             } catch (error) {
-                toast('Verificarea fișierelor HTML a eșuat. ' + error.message);
+                queueAutomaticConsole('html-invisible', 'Verificarea fișierelor HTML a eșuat', error.message, '#f87171');
                 return;
-            } finally {
-                finishLoading();
             }
+            if (Object.keys(scan.files).length || scan.errors.length) {
+                queueAutomaticNotice('html-invisible', () => showHtmlInvisibleCharacterReport(scan));
+            }
+        }
 
+        function showHtmlInvisibleCharacterReport(scan) {
             const files = Object.entries(scan.files);
             if (!files.length && !scan.errors.length) return;
 
@@ -8613,16 +9076,17 @@ if (isset($_GET['action'])) {
                 }
             };
             dialog.showModal();
+            return dialog;
         }
 
         async function runStartupArticleWorkflow() {
             let scanResult = { count: 0, files: [] };
-            const finishLoading = beginRoEnCheck('Verific paginile RO și EN…');
             try { scanResult = await scanAndRepairNewArticleIdentities(); }
             catch (error) { console.error('Verificarea initiala a identitatii articolelor a esuat:', error); }
-            finally { finishLoading(); }
-            if (scanResult.count) registerPendingRoTranslations(scanResult.files);
-            if (scanResult.count) await showNewArticleIdentityNotice(scanResult.files);
+            if (scanResult.count) {
+                registerPendingRoTranslations(scanResult.files);
+                queueNewArticleIdentityNotice(scanResult.files);
+            }
             const now = Date.now();
             const dateDelay = scanResult.count ? 30000 : 0;
             const flow = window.newArticleIdentityWorkflow = {
@@ -8633,7 +9097,7 @@ if (isset($_GET['action'])) {
             flow.pairTimer = setTimeout(async () => {
                 window.articleStartupChecksReady = true;
                 try { await syncCategoryPairs([], true); }
-                catch (error) { showEmailConsole('Sincronizare RO-EN - eroare', error.message, '#f87171'); }
+                catch (error) { queueAutomaticConsole('category-pairs-error', 'Sincronizare RO–EN – eroare', error.message, '#f87171'); }
                 finally {
                     if (window.newArticleIdentityWorkflow === flow) window.newArticleIdentityWorkflow = null;
                     schedulePendingRoTranslationReview();
@@ -8642,7 +9106,7 @@ if (isset($_GET['action'])) {
         }
 
         // Identitatea se verifica inaintea ferestrelor pentru date si corespondente.
-        window.articleStartupCheckPromise = new Promise(resolve => setTimeout(resolve, 0)).then(runStartupArticleWorkflow);
+        window.articleStartupCheckPromise = new Promise(resolve => setTimeout(resolve, 1500)).then(runStartupArticleWorkflow);
 
         function articleIdentityIssues(source, path) {
             // Doar fișierele aflate direct în Principal/ro sau Principal/en (fără subfoldere, fără
@@ -8669,154 +9133,20 @@ if (isset($_GET['action'])) {
             return issues;
         }
 
-        function canonicalLocalPath(filePath, canonicalUrl) {
-            const url = new URL(canonicalUrl);
-            if (!/^(www\.)?neculaifantanaru\.com$/i.test(url.hostname)) return null;
-            const match = sitePageIdentityPath(url.pathname).match(/^\/(en\/)?([^/]+\.html?)$/i);
-            if (!match) return null;
-            const file = decodeURIComponent(match[2]);
-            if (!/^[\w.-]+\.html?$/i.test(file)) return null;
-            const path = String(filePath).replace(/\\/g, '/');
-            const root = path.match(/^(.*)\/(?:ro|en)\/[^/]+$/i);
-            if (!root) return null;
-            return root[1] + '/' + (match[1] ? 'en' : 'ro') + '/' + file;
-        }
-
-        let identityDialogQueue = Promise.resolve();
-        async function checkArticleIdentity(tab, closing = false) {
-            if (postponeValidation('canonical-' + (tab && tab.id), () => checkArticleIdentity(tab))) return true;
-            if (!tab || tab.type === 'browser' || !tab.filePath) return true;
-            let source = tab.id === activeTabId && editor ? editor.getValue() : tab.editorContent;
-            let issues = articleIdentityIssues(source || '', tab.filePath);
-            if (issues.length && !tab._newCopyIdentityChecked) {
-                try {
-                    const sourceSnapshot = source || '';
-                    const identityFix = await repairNewUnpairedArticleIdentity(sourceSnapshot, tab.filePath);
-                    tab._newCopyIdentityChecked = identityFix.checked !== false;
-                    const latestSource = tab.id === activeTabId && editor ? editor.getValue() : tab.editorContent;
-                    if (identityFix.changed && latestSource === sourceSnapshot) {
-                        tab._identityRepairNotice = identityFix.message;
-                        tab.editorContent = identityFix.html;
-                        if (tab.id === activeTabId && editor) editor.setValue(identityFix.html);
-                        else { tab.isDirty = true; updateTabPresentation(tab); }
-                        source = identityFix.html;
-                    }
-                    else source = latestSource;
-                    issues = articleIdentityIssues(source || '', tab.filePath);
-                } catch (_) { /* Keep the normal canonical warning if automatic classification fails. */ }
-            }
-            if (!issues.length) return true;
-            const task = async () => {
-                if (!tabs.includes(tab)) return true;
-                const details = [];
-                for (const issue of issues) {
-                    let duplicate = '';
-                    if (/^[\w.-]+\.html?$/i.test(issue.target)) {
-                        try {
-                            const path = canonicalLocalPath(tab.filePath, issue.value);
-                            if (!path) throw new Error('Canonical fără corespondent local');
-                            const data = await (await fetch('?action=load&file=' + encodeURIComponent(path), { cache: 'no-store', signal: AbortSignal.timeout(5000) })).json();
-                            if (data.ok) {
-                                const other = new DOMParser().parseFromString(data.content, 'text/html');
-                                const canonical = other.querySelector('link[rel~="canonical"]');
-                                if (canonical && new URL(canonical.getAttribute('href'), issue.value).href === issue.value) duplicate = ' Mai există un fișier cu același canonical: ' + path + '.';
-                            }
-                        } catch (_) { /* The filename mismatch remains useful even when the other file cannot be read. */ }
-                    }
-                    details.push({ label: issue.label, value: issue.value, expected: issue.expected, duplicate: duplicate.trim() });
-                }
-                const current = tab.id === activeTabId && editor ? editor.getValue() : tab.editorContent;
-                if (!tabs.includes(tab)) return true;
-                const currentIssues = articleIdentityIssues(current || '', tab.filePath);
-                if (!currentIssues.length) return true;
-                if (JSON.stringify(currentIssues) !== JSON.stringify(issues)) {
-                    if (!closing) setTimeout(() => checkArticleIdentity(tab), 0);
-                    return false;
-                }
-                if (postponeValidation('canonical-' + tab.id, () => checkArticleIdentity(tab))) return true;
-                return new Promise(resolve => {
-                    if (!document.getElementById('canonicalCheckStyle')) {
-                        const st = document.createElement('style');
-                        st.id = 'canonicalCheckStyle';
-                        st.textContent =
-                            '#canonicalCheck{margin:auto;inset:0;max-height:calc(100vh - 48px);overflow-y:auto;max-width:720px;width:calc(100% - 48px);box-sizing:border-box;padding:0;border:1px solid #46516d;border-radius:16px;background:#1f2330;color:#f1f3f9;box-shadow:0 24px 80px #000a;font:15px/1.55 system-ui;overflow:hidden}' +
-                            '#canonicalCheck::backdrop{background:#0c0f17b8}' +
-                            '#canonicalCheck .cc-head{display:flex;gap:14px;align-items:center;padding:20px 26px;background:linear-gradient(90deg,#3b2a12,#2a2414);border-bottom:1px solid #6b4f1d}' +
-                            '#canonicalCheck .cc-icon{flex:none;width:40px;height:40px;border-radius:50%;background:#f59e0b;color:#1f2330;display:flex;align-items:center;justify-content:center;font:700 22px system-ui}' +
-                            '#canonicalCheck h2{margin:0;font-size:21px}' +
-                            '#canonicalCheck .cc-sub{margin:2px 0 0;color:#fcd9a0;font-size:14px}' +
-                            '#canonicalCheck .cc-body{padding:20px 26px 8px}' +
-                            '#canonicalCheck .cc-file{margin:0 0 18px;color:#9aa3b8;font-size:13px;overflow-wrap:anywhere}' +
-                            '#canonicalCheck .cc-file b{display:block;color:#f1f3f9;font-size:17px;margin-bottom:2px}' +
-                            '#canonicalCheck .cc-row{border-radius:10px;padding:10px 14px;overflow-wrap:anywhere}' +
-                            '#canonicalCheck .cc-row small{display:block;font:700 12px system-ui;letter-spacing:.06em;text-transform:uppercase;margin-bottom:3px}' +
-                            '#canonicalCheck .cc-row code{font:14px/1.45 ui-monospace,Consolas,monospace}' +
-                            '#canonicalCheck .cc-bad{background:#3a1d22;border:1px solid #b4414f}' +
-                            '#canonicalCheck .cc-bad small,#canonicalCheck .cc-bad code{color:#ff9aa5}' +
-                            '#canonicalCheck .cc-good{background:#16332a;border:1px solid #2f9e74}' +
-                            '#canonicalCheck .cc-good small,#canonicalCheck .cc-good code{color:#7ee2b8}' +
-                            '#canonicalCheck .cc-gap{height:14px}' +
-                            '#canonicalCheck .cc-dup{margin:12px 0 0;padding:8px 12px;border-radius:8px;background:#3a3214;border:1px solid #a58a2b;color:#fde68a;font-size:14px;overflow-wrap:anywhere}' +
-                            '#canonicalCheck .cc-issue+.cc-issue{margin-top:22px;padding-top:18px;border-top:1px dashed #46516d}' +
-                            '#canonicalCheck .cc-foot{display:flex;justify-content:flex-end;gap:12px;padding:16px 26px 22px}' +
-                            '#canonicalCheck button{padding:10px 20px;border-radius:8px;font:600 15px system-ui;cursor:pointer}' +
-                            '#canonicalCheck .cc-stay{border:0;background:#397ce8;color:#fff}' +
-                            '#canonicalCheck .cc-stay:hover{background:#4b8bf0}' +
-                            '#canonicalCheck .cc-leave{border:1px solid #5a6480;background:transparent;color:#d6dbe8}' +
-                            '#canonicalCheck .cc-leave:hover{background:#2c3244}' +
-                            '#canonicalCheck button:focus-visible{outline:3px solid #b8d2ff;outline-offset:2px}';
-                        document.head.appendChild(st);
-                    }
-                    const el = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text != null) n.textContent = text; return n; };
-                    const dialog = el('dialog');
-                    dialog.id = 'canonicalCheck';
-                    const head = el('div', 'cc-head');
-                    head.appendChild(el('div', 'cc-icon', '!'));
-                    const titles = el('div');
-                    titles.appendChild(el('h2', null, 'Verifică linkul canonical'));
-                    titles.appendChild(el('p', 'cc-sub', 'Linkul indică alt articol — probabil a rămas din fișierul copiat.'));
-                    head.appendChild(titles);
-                    dialog.appendChild(head);
-                    const body = el('div', 'cc-body');
-                    const fileBox = el('p', 'cc-file');
-                    const path = String(tab.filePath).replace(/\\/g, '/');
-                    fileBox.appendChild(el('b', null, path.split('/').pop()));
-                    fileBox.appendChild(document.createTextNode(path));
-                    body.appendChild(fileBox);
-                    for (const d of details) {
-                        const issue = el('div', 'cc-issue');
-                        const bad = el('div', 'cc-row cc-bad');
-                        bad.appendChild(el('small', null, '✗ ' + d.label + ' din fișier (greșit)'));
-                        bad.appendChild(el('code', null, d.value));
-                        issue.appendChild(bad);
-                        issue.appendChild(el('div', 'cc-gap'));
-                        const good = el('div', 'cc-row cc-good');
-                        good.appendChild(el('small', null, '✓ Link corect pentru acest fișier'));
-                        good.appendChild(el('code', null, d.expected));
-                        issue.appendChild(good);
-                        if (d.duplicate) issue.appendChild(el('p', 'cc-dup', '⚠ ' + d.duplicate));
-                        body.appendChild(issue);
-                    }
-                    dialog.appendChild(body);
-                    const foot = el('div', 'cc-foot');
-                    const finish = value => { dialog.close(); dialog.remove(); resolve(value); };
-                    if (closing) {
-                        const leave = el('button', 'cc-leave', 'Închid oricum');
-                        leave.onclick = () => finish(true);
-                        foot.appendChild(leave);
-                    }
-                    const stay = el('button', 'cc-stay', 'Revin la editare');
-                    stay.autofocus = true;
-                    stay.onclick = () => finish(false);
-                    foot.appendChild(stay);
-                    dialog.appendChild(foot);
-                    dialog.addEventListener('cancel', event => { event.preventDefault(); finish(false); });
-                    document.body.appendChild(dialog); dialog.showModal();
-                });
-            };
-            const result = identityDialogQueue.then(task, task);
-            identityDialogQueue = result.catch(() => true);
-            return result;
+        async function repairOpenedArticleIdentity(tab) {
+            if (!tab?.filePath || !tabs.includes(tab) || tab._newCopyIdentityChecked) return;
+            const source = tab.id === activeTabId && editor ? editor.getValue() : tab.editorContent;
+            if (!articleIdentityIssues(source || '', tab.filePath).length) return;
+            try {
+                const fix = await repairNewUnpairedArticleIdentity(source, tab.filePath);
+                tab._newCopyIdentityChecked = fix.checked !== false;
+                const latest = tab.id === activeTabId && editor ? editor.getValue() : tab.editorContent;
+                if (!fix.changed || !tabs.includes(tab) || latest !== source) return;
+                tab._identityRepairNotice = fix.message;
+                tab.editorContent = fix.html;
+                if (tab.id === activeTabId && editor) editor.setValue(fix.html);
+                else { tab.isDirty = true; updateTabPresentation(tab); }
+            } catch (error) { console.error(error); }
         }
 
         function newerIndexEntry(indexHtml, blockHtml) {
@@ -9149,26 +9479,16 @@ if (isset($_GET['action'])) {
         }
 
         function closeFindReplace() {
+            const doc = document.getElementById('preview').contentDocument;
+            const selection = captureDesignTextSelection(doc);
             document.getElementById('findReplaceDialog').classList.remove('visible');
             clearFindMarks();
             frCurrentMatches = [];
             document.getElementById('frInfo').textContent = '';
             _frLastQuery = '';
             frCurrentIdx = -1;
-            // Deselect in CodeMirror — just collapse cursor to remove selection highlight
-            if (editor) {
-                const cursor = editor.getCursor('from');
-                editor.setCursor(cursor);
-                editor.focus();
-            }
-            // Also deselect in design panel
-            try {
-                const iframe = document.getElementById('preview');
-                const win = iframe && iframe.contentWindow;
-                if (win && win.getSelection) {
-                    win.getSelection().removeAllRanges();
-                }
-            } catch (e) {}
+            if (viewMode === 'code') editor?.focus();
+            else restoreDesignTextSelection(doc, selection);
         }
 
         function clearFindMarks() {
@@ -9562,9 +9882,24 @@ if (isset($_GET['action'])) {
             toast(count + ' inlocuiri effectuate');
         }
 
+        let phpSyntaxRequested = false;
+
+        function updateEditorSyntax() {
+            const isPhp = /\.php$/i.test(currentFile || '');
+            const mode = isPhp && CodeMirror.modes.php ? 'application/x-httpd-php' : 'htmlmixed';
+            if (editor.getOption('mode') !== mode) editor.setOption('mode', mode);
+            if (!isPhp || CodeMirror.modes.php || phpSyntaxRequested) return;
+            phpSyntaxRequested = true;
+            const script = document.createElement('script');
+            script.src = 'https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/mode/php/php.min.js';
+            script.async = true;
+            script.onload = updateEditorSyntax;
+            document.head.appendChild(script);
+        }
+
         function initEditor() {
             editor = CodeMirror.fromTextArea(document.getElementById('code'), {
-                mode: 'application/x-httpd-php',
+                mode: 'htmlmixed',
                 lineNumbers: true,
                 theme: 'material-darker',
                 lineWrapping: true,
@@ -9833,7 +10168,9 @@ if (isset($_GET['action'])) {
                 if (!change || change.origin !== 'paste') return;
                 if (!/<(?:span|em|i|strong|b|u)\b[^>]*\bstyle\s*=/i.test((change.text || []).join('\n'))) return;
                 if (!isCurrentFileHtml()) return;
+                const pastedIn = editorTab();
                 setTimeout(() => {
+                    if (editorTab() !== pastedIn) return;
                     const src = cm.getValue();
                     const edits = computeAiStyledSpanEdits(src);
                     if (!edits.length) return;
@@ -9917,10 +10254,13 @@ if (isset($_GET['action'])) {
                     return;
                 }
                 clearTimeout(previewDebounceTimer);
+                const changedTab = activeTabId;
+                const changedPath = currentFile;
                 previewDebounceTimer = setTimeout(() => {
-                    const _iframe = document.getElementById('preview');
-                    const _doc = _iframe && _iframe.contentDocument;
-                    if (isCurrentFileHtml() && _doc && _doc.body) {
+                    previewDebounceTimer = null;
+                    if (changedTab !== activeTabId || changedPath !== currentFile) return;
+                    const doc = ownedDesignDocument();
+                    if (isCurrentFileHtml() && doc?.body) {
                         // Design panel already loaded — inject body directly without disk reload
                         applyCodeToDesignPanel();
                         lastPreviewHadBody = /<body\b/i.test(editor.getValue());
@@ -9936,6 +10276,7 @@ if (isset($_GET['action'])) {
             editor.getWrapperElement().addEventListener('mousedown', () => {
                 _isCodeDragging = true;
                 _frDesignWasLastFocused = false; // user clicked in code panel
+                lastDesignSelectionRange = null;
                 // Clear persistent image/icon highlight when user clicks in code
                 if (_imgClickMark) { _imgClickMark.clear(); _imgClickMark = null; }
             });
@@ -10360,16 +10701,15 @@ if (isset($_GET['action'])) {
             });
         }
 
-        // Butonul NEW din fereastra de start: deschide pagina model si afiseaza un memento.
+        // Butonul NEW din fereastra de start deschide pagina model.
         // Template-ul nu se salveaza niciodata peste el: la Save, pagina se scrie intr-un fisier nou
         // numit dupa CANONICAL (ex. .../bebe-new-go.html -> bebe-new-go.html), iar model-new.html ramane neatins.
         // Fara extensie intentionat: daca ajunge din greseala pe server, nu e servit ca pagina .html.
         var NEW_MODEL_PATH = 'e:/Carte/BB/17 - Site Leadership/Principal/ro/model-new';
         function normTplPath(p) { return String(p || '').replace(/\\/g, '/').replace(/\/+/g, '/').toLowerCase(); }
         function isTemplatePath(p) { return !!p && normTplPath(p) === normTplPath(NEW_MODEL_PATH); }
-        async function openNewFromModel() {
-            await openFile(NEW_MODEL_PATH);
-            if (isTemplatePath(currentFile)) showModelReminder();
+        function openNewFromModel() {
+            return openFile(NEW_MODEL_PATH);
         }
         async function resolveTemplateSaveTarget(html) {
             var tplName = NEW_MODEL_PATH.split('/').pop();
@@ -10409,24 +10749,6 @@ if (isset($_GET['action'])) {
             } catch (eChk) { }
             return input;
         }
-        function showModelReminder() {
-            var old = document.getElementById('modelReminderPopup');
-            if (old) old.remove();
-            var box = document.createElement('div');
-            box.id = 'modelReminderPopup';
-            box.style.cssText = 'position:fixed;inset:0;z-index:100000;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,.45)';
-            box.innerHTML =
-                '<div style="background:#1f2937;border:2px solid #facc15;border-radius:10px;padding:24px 32px;max-width:520px;text-align:center;box-shadow:0 10px 40px rgba(0,0,0,.6)">' +
-                '<div style="font-size:22px;font-weight:700;color:#facc15;margin-bottom:10px"><i class="fas fa-exclamation-triangle"></i> Atentie</div>' +
-                '<div style="font-size:18px;color:#eee;margin-bottom:20px">Schimba <b>TITLUL</b> si <b>CANONICAL LINK</b></div>' +
-                '<button class="btn btn-primary" style="font-size:16px;padding:8px 28px">OK</button></div>';
-            box.addEventListener('click', function (e) {
-                if (e.target === box || e.target.tagName === 'BUTTON') box.remove();
-            });
-            document.body.appendChild(box);
-            box.querySelector('button').focus();
-        }
-
         async function prepareNewArticleIdentity(path, source) {
             const match = /\/Principal\/(ro|en)\/([^/]+\.html?)$/i.exec(String(path || '').replace(/\\/g, '/'));
             if (!match) return { content: source, repaired: false };
@@ -10434,17 +10756,17 @@ if (isset($_GET['action'])) {
             const fileName = match[2];
             const relative = lang + '/' + fileName;
             try {
-                // Prima verificare: cauta numele nou in steagurile tuturor articolelor din limba opusa.
+                const fix = repairCopiedArticleIdentity(source, path);
+                if (!fix.changed) return { content: source, repaired: false };
+                // Caută un corespondent numai când canonicalul sau steagul propriu trebuie reparat.
                 const checkResponse = await fetch('?action=articleFlagCounterpartCheck&file=' + encodeURIComponent(relative), { cache: 'no-store' });
                 const counterpart = await checkResponse.json();
                 if (!checkResponse.ok || !counterpart.ok || counterpart.hasCounterpart) return { content: source, repaired: false };
-                const fix = repairCopiedArticleIdentity(source, path);
-                if (!fix.changed) return { content: source, repaired: false };
                 const body = new URLSearchParams({ file: relative, flagLang: lang, flagTarget: fileName });
                 const repairResponse = await fetch('?action=repairArticleIdentity', { method: 'POST', body });
                 const result = await repairResponse.json();
                 if (!repairResponse.ok || !result.ok) throw new Error(result.error || ('HTTP ' + repairResponse.status));
-                const freshResponse = await fetch('?action=load&file=' + encodeURIComponent(path), { cache: 'no-store' });
+                const freshResponse = await fetch('?action=load&withPreview=1&file=' + encodeURIComponent(path), { cache: 'no-store' });
                 const fresh = await freshResponse.json();
                 if (!freshResponse.ok || !fresh.ok) throw new Error(fresh.error || 'Fisierul reparat nu a putut fi reincarcat.');
                 const now = Date.now();
@@ -10454,10 +10776,8 @@ if (isset($_GET['action'])) {
                     schedulePendingRoTranslationReview();
                 }
                 closeDateDuplicatesDialog('all');
-                const oldPairReport = document.getElementById('categoryPairReport');
-                if (oldPairReport) oldPairReport.remove();
-                toast('In Noul fisier au fost inlocuite canonical si flags');
-                return { content: fresh.content, repaired: true, message: 'Canonicalul si steagul propriu au fost inlocuite automat.' };
+                queueNewArticleIdentityNotice([relative]);
+                return { content: fresh.content, preview: fresh.preview, repaired: true, message: 'Canonicalul si steagul propriu au fost inlocuite automat.' };
             } catch (error) {
                 console.error('Verificarea identitatii articolului nou:', error);
                 return { content: source, repaired: false };
@@ -10475,35 +10795,40 @@ if (isset($_GET['action'])) {
                         await new Promise(resolve => setTimeout(resolve, 0));
                     }
                     await syncCategoryPairs([], true);
+                } catch (error) {
+                    queueAutomaticConsole('category-pairs-error', 'Sincronizare RO–EN – eroare', error.message, '#f87171');
                 } finally {
                     if (window.newArticleIdentityWorkflow === flow) window.newArticleIdentityWorkflow = null;
                 }
             }, Math.max(0, flow.pairCheckAt - Date.now()));
         }
 
-        async function openFile(path, el) {
-            // Lista mare cu toate datele duplicate e doar pentru pornire (fără HTML deschis);
-            // rămâne deschisă doar când fișierul e deschis chiar din link-ul ei.
-            if (!window._dateDupOpeningFromList && typeof closeDateDuplicatesDialog === 'function') {
-                closeDateDuplicatesDialog('all');
-                const ld = document.getElementById('linkDuplicatesDialog');
-                if (ld) ld.remove();
-            }
-            // Check if file is already open in a tab
-            var existing = findTabByPath(path);
-            if (existing) {
-                switchToTab(existing.id);
-                hideOverlay();
-                return;
-            }
+        async function openFile(path, el, reportError = false) {
+            filesOpening++;
+            flushAutomaticNotices();
             try {
-                if (window.articleStartupCheckPromise) await window.articleStartupCheckPromise;
+                closeDateDuplicatesDialog('all');
+                document.getElementById('linkDuplicatesDialog')?.remove();
+
+                const existing = findTabByPath(path);
+                if (existing) {
+                    switchToTab(existing.id);
+                    hideOverlay();
+                    return;
+                }
                 toast('Se deschide...');
-                const res = await fetch('?action=load&file=' + encodeURIComponent(path));
+                const res = await fetch('?action=load&withPreview=1&file=' + encodeURIComponent(path), { signal: AbortSignal.timeout(10000) });
                 const data = await res.json();
-                if (!data.ok) { toast('Eroare: ' + data.error); return; }
+                if (!res.ok || !data.ok) throw new Error(data.error || ('HTTP ' + res.status));
                 const prepared = await prepareNewArticleIdentity(data.file || path, data.content);
+                const alreadyOpen = findTabByPath(data.file || path);
+                if (alreadyOpen) {
+                    switchToTab(alreadyOpen.id);
+                    hideOverlay();
+                    return;
+                }
                 data.content = prepared.content;
+                const preview = prepared.repaired ? prepared.preview : data.preview;
 
                 // Close browser panel if open (switching to a file tab)
                 if (browserPanelOpen) {
@@ -10536,8 +10861,9 @@ if (isset($_GET['action'])) {
                     tab._newCopyIdentityChecked = true;
                     tab._identityRepairNotice = prepared.message;
                 }
+                if (typeof preview === 'string') tab.renderedPreview = { source: tab.originalContent, html: preview };
                 tabs.push(tab);
-                    setTimeout(() => checkArticleIdentity(tab), 0);
+                    setTimeout(() => repairOpenedArticleIdentity(tab), 0);
                     scheduleRecentArticlesCheck();
                 activeTabId = tab.id;
 
@@ -10572,174 +10898,161 @@ if (isset($_GET['action'])) {
                 } catch (eSync) { console.error(eSync); }
                 if (prepared.repaired) scheduleNewArticleFollowup(tab, data.file || path);
             } catch (e) {
-                toast('Eroare la deschidere: ' + e.message);
+                const message = e.name === 'TimeoutError' ? 'Serverul local nu a răspuns la timp.' : e.message;
+                if (reportError) throw new Error(message);
+                toast('Eroare la deschidere: ' + message);
+            } finally {
+                filesOpening--;
+                if (automaticNoticeIdle()) {
+                    scheduleRecentArticlesCheck();
+                    flushHomepageIndexNotices();
+                }
+                flushAutomaticNotices();
             }
         }
 
         async function saveFile() {
-            if (!editor) return;
-            if (typeof flushPendingDesignSync === 'function') flushPendingDesignSync(true);
-            if (!currentFile) {
-                const hint =
-                    'Acest fisier a fost deschis prin Drag & Drop si nu are o cale cunoscuta pe disc.\n\n' +
-                    'Scrie mai jos CALEA COMPLETA unde vrei sa fie salvat,\n' +
-                    'de exemplu:\n' +
-                    'e:/Carte/BB/17 - Site Leadership/Principal/en/the-feelings-of-an-artist-fascinated-by-the-meticulousness-of-his-passion.html';
-                const input = window.prompt(hint, '');
-                if (!input) {
-                    showErrorPopup(
-                        'Salvarea a fost anulata.\n\n' +
-                        'Motiv: fisierul nu are o cale cunoscuta pe disc, iar nicio cale noua nu a fost furnizata.\n\n' +
-                        'Poti deschide fisierul prin campul de cale din ecranul initial\n' +
-                        'sau poti apasa din nou Save si sa introduci o cale completa.');
-                    return;
-                }
-                const trimmed = input.trim();
-                if (!trimmed) {
-                    showErrorPopup('Calea introdusa este goala. Te rog sa incerci din nou cu o cale completa catre fisier.');
-                    return;
-                }
-                currentFile = trimmed;
+            let tab = editorTab();
+            if (!editor || (!tab && (activeTabId !== null || currentFile))) return false;
+            if (tab && (tab.saving || tab.filePath !== currentFile)) return false;
+            flushPendingDesignSync(true);
+            if (!tab) {
+                const doc = ownedDesignDocument();
+                tab = createTabState({ editorContent: editor.getValue(), viewMode, lastPreviewHadBody });
+                tab.isDirty = !!tab.editorContent;
+                tabs.push(tab);
+                activeTabId = tab.id;
+                if (doc) designPreviewOwner.tabId = tab.id;
+                renderTabs();
             }
-            var savedFromTemplate = null, templateWritten = false;
-            if (isTemplatePath(currentFile)) {
-                var tplTarget = await resolveTemplateSaveTarget(editor.getValue());
-                if (!tplTarget) return;
-                savedFromTemplate = currentFile;
-                currentFile = tplTarget;
-            }
+            const originalPath = tab.filePath;
+            const rawContent = editor.getValue();
+            const wasTemplate = isTemplatePath(originalPath);
+            const isFromTab = () => editorTab() === tab && currentFile === originalPath;
+            let savePath = originalPath;
+            tab.saving = true;
             try {
-                var rawContent = editor.getValue();
-                var contentToSave = rawContent;
-                if (isCurrentFileHtml() && typeof removePasteWhitespaceNormalSpansFromHtml === 'function') {
+                if (!savePath) {
+                    const path = window.prompt('Scrie calea completă unde vrei să salvezi fișierul.', '');
+                    if (!path?.trim()) return false;
+                    savePath = path.trim();
+                } else if (wasTemplate) {
+                    savePath = await resolveTemplateSaveTarget(rawContent);
+                    if (!savePath || !tabs.includes(tab)) return false;
+                }
+                const isHtml = wasTemplate || /\.html?$/i.test(savePath);
+                let contentToSave = rawContent;
+                if (isHtml && typeof removePasteWhitespaceNormalSpansFromHtml === 'function') {
                     contentToSave = removePasteWhitespaceNormalSpansFromHtml(contentToSave);
                 }
-                if (isCurrentFileHtml() && typeof cleanAiStyledSpansInHtml === 'function') {
+                if (isHtml && typeof cleanAiStyledSpansInHtml === 'function') {
                     contentToSave = stripFindMarksFromHtml(contentToSave);
                     contentToSave = cleanAiStyledSpansInHtml(contentToSave);
                 }
-                if (isCurrentFileHtml() && typeof removeOrphanClosingSpansFromParagraphs === 'function') {
+                if (isHtml && typeof removeOrphanClosingSpansFromParagraphs === 'function') {
                     contentToSave = removeOrphanClosingSpansFromParagraphs(contentToSave);
                 }
-                if (isCurrentFileHtml() && typeof normalizeTextParagraphInlineFormatting === 'function') {
+                if (isHtml && typeof normalizeTextParagraphInlineFormatting === 'function') {
                     contentToSave = normalizeTextParagraphInlineFormatting(contentToSave);
                 }
-                if (isCurrentFileHtml() && typeof joinSasaParagraphClosingTags === 'function') {
+                if (isHtml && typeof joinSasaParagraphClosingTags === 'function') {
                     contentToSave = joinSasaParagraphClosingTags(contentToSave);
                 }
-                if (isCurrentFileHtml() && typeof applySasaTeaserToMetaDescription === 'function') {
+                if (isHtml && typeof applySasaTeaserToMetaDescription === 'function') {
                     contentToSave = applySasaTeaserToMetaDescription(contentToSave);
                 }
-                if (isCurrentFileHtml() && typeof applyH1ToPageTitles === 'function') {
+                if (isHtml && typeof applyH1ToPageTitles === 'function') {
                     contentToSave = applyH1ToPageTitles(contentToSave);
                 }
-                var protectedTail = null;
-                if (activeTabId) {
-                    for (var _sti = 0; _sti < tabs.length; _sti++) {
-                        if (tabs[_sti].id === activeTabId) {
-                            protectedTail = tabs[_sti].protectedBodyScriptTail;
-                            break;
-                        }
-                    }
+                if (tab.protectedBodyScriptTail) {
+                    contentToSave = applyProtectedScriptsToFullHtml(contentToSave, tab.protectedBodyScriptTail);
                 }
-                if (protectedTail && typeof applyProtectedScriptsToFullHtml === 'function') {
-                    contentToSave = applyProtectedScriptsToFullHtml(contentToSave, protectedTail);
-                }
-                const body = new URLSearchParams();
-                body.append('file', currentFile);
-                body.append('content', contentToSave);
+                const body = new URLSearchParams({ file: savePath, content: contentToSave });
                 const res = await fetch('?action=save', { method: 'POST', body });
                 const data = await res.json();
                 if (!data.ok) {
-                    if (savedFromTemplate) currentFile = savedFromTemplate;
                     toast('Eroare la salvare: ' + data.error);
-                    return;
+                    return false;
                 }
-                if (savedFromTemplate) { templateWritten = true; addToRecentFiles(currentFile); }
+                if (!originalPath || wasTemplate) addToRecentFiles(savePath);
                 if (typeof data.content === 'string') contentToSave = data.content;
                 queueHomepageIndexNotice(data.indexUpdate);
-                // Dacă doar serverul a sincronizat meta (client vechi / cache), reîncarcă fișierul salvat
                 if (data.metaSynced && contentToSave === rawContent && data.file) {
-                    try {
-                        const resReload = await fetch('?action=load&file=' + encodeURIComponent(data.file));
-                        const reloadData = await resReload.json();
-                        if (reloadData.ok && reloadData.content) {
-                            contentToSave = reloadData.content;
-                        }
-                    } catch (eReload) { /* păstrăm contentToSave */ }
+                    const saved = await dateSyncLoad(savePath);
+                    if (saved !== null) contentToSave = saved;
                 }
-                if (contentToSave !== rawContent) {
-                    const codeScroll = editor.getScrollInfo();
-                    const codeSelections = editor.listSelections();
-                    const wasSyncFromDesign = isSyncFromDesign;
-                    isSyncFromDesign = true;
-                    try {
-                        editor.operation(() => {
-                            editor.setValue(contentToSave);
-                            editor.setSelections(codeSelections, undefined, { scroll: false });
-                            editor.scrollTo(codeScroll.left, codeScroll.top);
-                        });
-                    } finally {
-                        isSyncFromDesign = wasSyncFromDesign;
-                    }
-                    // Save-time normalization updates the source only. Keep the live Design
-                    // DOM, selection and scroll intact; the clean baseline is recorded below.
-                }
-                if (data.metaSynced || (typeof data.content !== 'string' && contentToSave !== rawContent)) {
-                    toast('Meta description și titluri pagină actualizate din articol (SASA-1 / H1).');
-                }
-                isDirty = false;
-                if (activeTabId) {
-                    var tab = null;
-                    for (var i = 0; i < tabs.length; i++) { if (tabs[i].id === activeTabId) { tab = tabs[i]; break; } }
-                    if (tab) {
-                        tab.isDirty = false;
-                        tab.filePath = currentFile;
-                        tab.fileName = shortName(currentFile);
-                        var _prevSavedContent = tab.originalContent;
-                        tab.originalContent = contentToSave;
-                        tab.originalContentNorm = normalizeHtmlForCompare(tab.originalContent);
-                        tab.editorContent = tab.originalContent;
-                        var _newTail = extractProtectedBodyScriptTail(contentToSave);
-                        if (_newTail) tab.protectedBodyScriptTail = _newTail;
-                        lastDesignSnapshot = getDesignBodyHtml();
-                        tab.lastDesignSnapshot = lastDesignSnapshot;
-                        // Save always establishes a new clean baseline. Keep the undo/redo
-                        // history, but compare future Design syncs with what was just saved,
-                        // not with the version that was clean before the edit.
-                        designCleanCode = contentToSave;
-                        designCleanBodyHtml = lastDesignSnapshot;
-                        tab.designCleanCode = designCleanCode;
-                        tab.designCleanBodyHtml = designCleanBodyHtml;
-                        tab.designUndoStack = designUndoStack.slice();
-                        tab.designRedoStack = designRedoStack.slice();
-                        tab.undoHistory = editor.getDoc().getHistory();
-                        tab.tabLabel = getTabLabel(contentToSave, currentFile);
-                        tab.fullTitle = getTabFullTitle(contentToSave, currentFile);
-                        removeTabBackup(tab.id);
-                        if (typeof syncLinkedCategoryDescriptionAfterArticleSave === 'function' && tab.type !== 'browser' &&
-                            currentFile && isCurrentFileHtml()) {
-                            refreshTabLinkedCategory(tab);
-                            await syncLinkedCategoryDescriptionAfterArticleSave(tab, tab.originalContent);
-                            await syncArticleBlockToCategoryAndIndexAfterSave(currentFile, tab.originalContent);
-                            // Pagină de categorie / index: data schimbată la un articol → și în articol
-                            try { await syncListDatesToArticlesAfterSave(currentFile, _prevSavedContent, tab.originalContent); } catch (e) { console.error(e); }
-                            // Articol din ro/ → aceeași dată și în traducerea din en/ (articol + categorie + index)
-                            if (!isHtmlCategoryListingPage(tab.originalContent)) {
-                                try { await syncDateToEnglishCounterpart(currentFile, tab.originalContent); } catch (e) { console.error(e); }
+
+                const previousContent = tab.originalContent;
+                const current = isFromTab();
+                if (current) flushPendingDesignSync(true);
+                if (tabs.includes(tab)) {
+                    const latest = current ? editor.getValue() : tab.editorContent;
+                    const changedDuringSave = latest !== rawContent && latest !== contentToSave;
+                    tab.originalContent = contentToSave;
+                    tab.originalContentNorm = normalizeHtmlForCompare(contentToSave);
+                    tab.editorContent = changedDuringSave ? latest : contentToSave;
+                    tab.filePath = savePath;
+                    tab.fileName = shortName(savePath);
+                    tab.protectedBodyScriptTail = extractProtectedBodyScriptTail(contentToSave);
+                    tab.isDirty = changedDuringSave;
+                    if (current) {
+                        if (!changedDuringSave && latest !== contentToSave) {
+                            const scroll = editor.getScrollInfo();
+                            const selections = editor.listSelections();
+                            const previousSync = isSyncFromDesign;
+                            isSyncFromDesign = true;
+                            try {
+                                editor.operation(() => {
+                                    editor.setValue(contentToSave);
+                                    editor.setSelections(selections, undefined, { scroll: false });
+                                    editor.scrollTo(scroll.left, scroll.top);
+                                });
+                            } finally {
+                                isSyncFromDesign = previousSync;
                             }
                         }
-                        tab.categorySyncDescriptionBaseline = getCategorySyncDescriptionFromArticleHtml(tab.originalContent);
-                        updateTabPresentation(tab);
+                        isDirty = changedDuringSave;
+                        if (!changedDuringSave) {
+                            lastDesignSnapshot = getDesignBodyHtml();
+                            designCleanBodyHtml = lastDesignSnapshot;
+                            designCleanCode = contentToSave;
+                            tab.lastDesignSnapshot = lastDesignSnapshot;
+                            tab.designCleanBodyHtml = designCleanBodyHtml;
+                            tab.designCleanCode = designCleanCode;
+                        }
+                        currentFile = savePath;
+                        tab.undoHistory = editor.getDoc().getHistory();
+                        if (originalPath !== savePath) updatePreview();
+                    } else if (!changedDuringSave) {
+                        tab.designCleanBodyHtml = null;
+                        tab.designCleanCode = contentToSave;
                     }
+                    tab.tabLabel = getTabLabel(tab.editorContent, savePath);
+                    tab.fullTitle = getTabFullTitle(tab.editorContent, savePath);
+                    if (changedDuringSave) backupDirtyTabs();
+                    else removeTabBackup(tab.id);
+                    updateTabPresentation(tab);
                 }
-                // Silent save: NO preview reload — avoids page flicker
-                // Preview is already up-to-date (changes are synced live)
-                toast('Salvat!');
+
+                if (isHtml) {
+                    refreshTabLinkedCategory(tab);
+                    await syncLinkedCategoryDescriptionAfterArticleSave(tab, contentToSave);
+                    await syncArticleBlockToCategoryAndIndexAfterSave(savePath, contentToSave);
+                    try { await syncListDatesToArticlesAfterSave(savePath, previousContent, contentToSave); } catch (e) { console.error(e); }
+                    if (!isHtmlCategoryListingPage(contentToSave)) {
+                        try { await syncRoDateToLists(savePath, contentToSave); } catch (e) { console.error(e); }
+                        try { await syncDateToEnglishCounterpart(savePath, contentToSave); } catch (e) { console.error(e); }
+                    }
+                    tab.categorySyncDescriptionBaseline = getCategorySyncDescriptionFromArticleHtml(contentToSave);
+                }
+                toast('Salvat: ' + shortName(savePath));
                 scheduleRecentArticlesCheck(2500);
+                return true;
             } catch (e) {
-                if (savedFromTemplate && !templateWritten) currentFile = savedFromTemplate;
-                toast('Eroare la salvare');
+                toast('Eroare la salvare: ' + e.message);
+                return false;
+            } finally {
+                tab.saving = false;
             }
         }
 
@@ -11081,7 +11394,8 @@ if (isset($_GET['action'])) {
         function isAiStyledSpan(el) {
             if (!el || el.nodeName !== 'SPAN') return false;
             const attrs = el.attributes;
-            return !!(attrs && attrs.length === 1 && String(attrs[0].name).toLowerCase() === 'style');
+            return !!(attrs && attrs.length === 1 && attrs[0].name === 'style'
+                && !/^font-style:\s*normal\s*;?$/i.test(attrs[0].value.trim()));
         }
 
         function paragraphTextIsAllInside(p, test) {
@@ -11262,6 +11576,164 @@ if (isset($_GET['action'])) {
             toast('Am curățat ' + count + ' loc(uri): stil AI (span style) / marcaje de căutare rămase în cod. Salvează ca să rămână.');
         }
 
+        // ── PIN: stegulet pe paragraful cu cursorul + pe paragraful corespondent din ro/en ──
+        // Doar vizual: steguletul stă în <html>, în afara <body>, deci nu ajunge niciodată în cod.
+        // Corespondentul: ro → linkul /en/… din FLAGS; en → linkul ro (fără prefix de limbă) din FLAGS.
+        // Paragrafele se potrivesc după poziție: h1.den_articol + paragrafele dintre SASA-1 și SASA-2.
+        const PARAGRAPH_PINS_KEY = 'htmlEditorParagraphPins';
+        let paragraphPins = (function () {
+            try { return JSON.parse(localStorage.getItem(PARAGRAPH_PINS_KEY) || '{}') || {}; } catch (e) { return {}; }
+        })();
+        let paragraphPinTimer = null;
+
+        function paragraphPinKey(path) {
+            return String(path || '').replace(/\\/g, '/').toLowerCase();
+        }
+
+        function saveParagraphPins() {
+            try {
+                if (Object.keys(paragraphPins).length) localStorage.setItem(PARAGRAPH_PINS_KEY, JSON.stringify(paragraphPins));
+                else localStorage.removeItem(PARAGRAPH_PINS_KEY);
+            } catch (e) { }
+        }
+
+        function paragraphPinCounterpartPath(path, html) {
+            const norm = String(path || '').replace(/\\/g, '/');
+            const m = /^(.*)\/(ro|en)\/([^\/]+\.html?)$/i.exec(norm);
+            if (!m) return null;
+            const flags = /<!--\s*FLAGS_1\s*-->([\s\S]*?)<!--\s*FLAGS\s*-->/i.exec(html || '');
+            if (!flags) return null;
+            const lang = m[2].toLowerCase();
+            const re = lang === 'ro'
+                ? /href\s*=\s*["']https?:\/\/(?:www\.)?neculaifantanaru\.com\/en\/([^"'#?\/]+\.html?)["']/i
+                : /href\s*=\s*["']https?:\/\/(?:www\.)?neculaifantanaru\.com\/([^"'#?\/]+\.html?)["']/i;
+            const link = re.exec(flags[1]);
+            if (!link) return null;
+            const otherLang = lang === 'ro' ? (m[2] === 'RO' ? 'EN' : 'en') : (m[2] === 'EN' ? 'RO' : 'ro');
+            return m[1] + '/' + otherLang + '/' + link[1];
+        }
+
+        // Paragrafele „numărabile” ale articolului, în ordinea din pagină.
+        function paragraphPinBlocks(doc) {
+            if (!doc || !doc.body) return [];
+            let sasa1 = null, sasa2 = null;
+            const walker = doc.createTreeWalker(doc.body, NodeFilter.SHOW_COMMENT, null);
+            let node;
+            while ((node = walker.nextNode())) {
+                const val = (node.nodeValue || '').trim();
+                if (val === 'SASA-1' && !sasa1) sasa1 = node;
+                else if (val === 'SASA-2' && sasa1 && !sasa2) sasa2 = node;
+            }
+            const hasText = el => (el.textContent || '').replace(/ /g, ' ').trim() !== '';
+            const blocks = [];
+            const h1 = doc.querySelector('h1.den_articol');
+            if (h1 && hasText(h1)) blocks.push(h1);
+            const all = Array.from(doc.body.querySelectorAll('p, h2, h3, h4, h5, h6'));
+            if (sasa1 && sasa2) {
+                all.forEach(el => {
+                    const afterStart = sasa1.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING;
+                    const beforeEnd = sasa2.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_PRECEDING;
+                    if (afterStart && beforeEnd && hasText(el) && !el.parentElement.closest('p')) blocks.push(el);
+                });
+            } else {
+                all.forEach(el => {
+                    if (el.matches('p.text_obisnuit, p.text_obisnuit2') && hasText(el)) blocks.push(el);
+                });
+            }
+            return blocks;
+        }
+
+        function removeParagraphPinPair(key) {
+            const rec = paragraphPins[key];
+            if (!rec) return;
+            if (rec.partner && paragraphPins[rec.partner] && paragraphPins[rec.partner].partner === key) delete paragraphPins[rec.partner];
+            delete paragraphPins[key];
+        }
+
+        function toggleParagraphPin(btn) {
+            if (btn) btn.blur();
+            if (!editor || !currentFile) { toast('Deschide întâi un articol.'); return; }
+            const key = paragraphPinKey(currentFile);
+            const doc = ownedDesignDocument();
+            const blocks = paragraphPinBlocks(doc);
+            const caretP = getDesignCaretParagraph();
+            const caretIdx = caretP ? blocks.indexOf(caretP) : -1;
+            const current = paragraphPins[key];
+            // Încă un click (pe același paragraf sau fără cursor într-un paragraf) → scoate pinul din ambele fișiere
+            if (current && (caretIdx === -1 || caretIdx === current.index)) {
+                removeParagraphPinPair(key);
+                saveParagraphPins();
+                renderParagraphPin();
+                toast('Pin scos.');
+                return;
+            }
+            if (!doc) { toast('Pin: treci în Design sau Split și pune cursorul într-un paragraf.'); return; }
+            if (caretIdx === -1) { toast('Pin: pune cursorul într-un paragraf din articol (între SASA-1 și SASA-2).'); return; }
+            if (current) removeParagraphPinPair(key); // mută pinul pe alt paragraf
+            const otherPath = paragraphPinCounterpartPath(currentFile, editor.getValue());
+            const otherKey = otherPath ? paragraphPinKey(otherPath) : null;
+            if (otherKey && paragraphPins[otherKey]) removeParagraphPinPair(otherKey);
+            paragraphPins[key] = { index: caretIdx, total: blocks.length, partner: otherKey };
+            if (otherKey) paragraphPins[otherKey] = { index: caretIdx, total: blocks.length, partner: key, scrollPending: true };
+            saveParagraphPins();
+            renderParagraphPin();
+            const otherTab = otherPath ? tabs.find(t => paragraphPinKey(t.filePath) === otherKey) : null;
+            if (!otherPath) toast('Pin pus aici. Nu găsesc fișierul corespondent în FLAGS (ro ↔ en).');
+            else toast('Pin pus pe paragraful ' + (caretIdx + 1) + ' și în ' + otherPath.split('/').slice(-2).join('/')
+                + (otherTab ? '' : ' (apare când deschizi fișierul)') + '.');
+        }
+
+        function renderParagraphPin() {
+            const doc = ownedDesignDocument();
+            const rec = currentFile ? paragraphPins[paragraphPinKey(currentFile)] : null;
+            const existing = doc && doc.getElementById('editor-paragraph-pin');
+            if (!doc || !rec) {
+                if (existing) existing.remove();
+                if (!Object.keys(paragraphPins).length) { clearInterval(paragraphPinTimer); paragraphPinTimer = null; }
+                return;
+            }
+            const blocks = paragraphPinBlocks(doc);
+            if (!blocks.length) { if (existing) existing.remove(); return; }
+            const idx = Math.min(rec.index, blocks.length - 1);
+            const el = blocks[idx];
+            const win = doc.defaultView;
+            const r = el.getBoundingClientRect();
+            const top = r.top + win.scrollY, left = r.left + win.scrollX;
+            let box = existing;
+            if (!box) {
+                box = doc.createElement('div');
+                box.id = 'editor-paragraph-pin';
+                box.setAttribute('contenteditable', 'false');
+                box.style.cssText = 'position:absolute;pointer-events:none;z-index:2147483647;box-sizing:border-box;'
+                    + 'border:2px solid #dc2626;border-radius:4px;background:rgba(220,38,38,0.07);';
+                const flag = doc.createElement('div');
+                flag.className = 'editor-paragraph-pin-flag';
+                flag.style.cssText = 'position:absolute;top:-4px;font:22px/1 "Segoe UI Emoji",sans-serif;';
+                flag.textContent = '\u{1F6A9}';
+                box.appendChild(flag);
+                doc.documentElement.appendChild(box); // în afara <body> → nu intră în cod
+            }
+            const pad = 4;
+            const geom = [left - pad, top - pad, r.width + pad * 2, r.height + pad * 2].map(v => Math.round(v) + 'px');
+            if (box.style.left !== geom[0]) box.style.left = geom[0];
+            if (box.style.top !== geom[1]) box.style.top = geom[1];
+            if (box.style.width !== geom[2]) box.style.width = geom[2];
+            if (box.style.height !== geom[3]) box.style.height = geom[3];
+            const flag = box.firstChild;
+            const flagLeft = left >= 34 ? '-32px' : '2px';
+            if (flag.style.left !== flagLeft) flag.style.left = flagLeft;
+            const mismatch = rec.total && rec.total !== blocks.length;
+            box.title = mismatch ? 'Numărul de paragrafe diferă între ro și en (' + rec.total + ' / ' + blocks.length + '): verifică vecinii.' : '';
+            if (rec.scrollPending) {
+                delete rec.scrollPending;
+                saveParagraphPins();
+                el.scrollIntoView({ block: 'center' });
+                if (mismatch) toast('Pin: numărul de paragrafe diferă între ro și en (' + rec.total + ' / ' + blocks.length + '); verifică și paragrafele vecine.');
+            }
+            if (!paragraphPinTimer) paragraphPinTimer = setInterval(renderParagraphPin, 400);
+        }
+        if (Object.keys(paragraphPins).length) paragraphPinTimer = setInterval(renderParagraphPin, 400);
+
         // ── Butoanele N / B la nivel de paragraf ──
         function getDesignCaretParagraph() {
             const iframe = document.getElementById('preview');
@@ -11324,6 +11796,7 @@ if (isset($_GET['action'])) {
         }
 
         function setDesignParagraphStyle(p, cls) {
+            const selection = captureDesignTextSelection(p.ownerDocument);
             designPushCurrentState();
             if (p.tagName !== 'P') {
                 const paragraph = p.ownerDocument.createElement('p');
@@ -11336,7 +11809,7 @@ if (isset($_GET['action'])) {
             // N = paragraf complet curat; B = bold pe tot paragraful, dar păstrează italic/underline
             stripParagraphToPlain(p, cls === 'text_obisnuit2');
             p.className = cls;
-            placeCaretAtEnd(p);
+            if (!restoreDesignTextSelection(p.ownerDocument, selection)) placeCaretAtEnd(p);
             syncFromDesign();
             lastDesignSnapshot = getDesignBodyHtml();
             if (typeof updatePropertiesPanelFromSelection === 'function') {
@@ -11462,9 +11935,8 @@ if (isset($_GET['action'])) {
         }
 
         function syncFromDesign(force) {
-            if (isSyncFromCode && !force) return;
-            const iframe = document.getElementById('preview');
-            const doc = iframe.contentDocument;
+            if (previewDebounceTimer || (isSyncFromCode && !force)) return;
+            const doc = ownedDesignDocument();
             if (!doc || !doc.body || !editor) return;
             const full = editor.getValue();
             const bodyRe = /<body([^>]*)>[\s\S]*<\/body>/i;
@@ -11481,11 +11953,13 @@ if (isset($_GET['action'])) {
                     return;
                 }
             }
+            const selection = captureDesignTextSelection(doc);
             // Remove CROP highlight from DOM before reading so it never persists to code
             clearSasaDesignHighlight(doc);
             cleanupParagraphBoundaryBrArtifacts(doc);
             removePasteWhitespaceNormalSpansFromDom(doc.body);
             cleanAiStyledSpansInRoot(doc.body);
+            restoreDesignTextSelection(doc, selection);
             // Replace &nbsp; with regular space in SASA region and h1.den_articol
             var rawInner = cleanNbspInHtml(doc.body.innerHTML);
             rawInner = removePasteWhitespaceNormalSpansFromHtml(rawInner);
@@ -11576,7 +12050,7 @@ if (isset($_GET['action'])) {
         function makeDesignEditable() {
             const iframe = document.getElementById('preview');
             const doc = iframe.contentDocument;
-            if (!doc || !doc.body || !isCurrentFileHtml()) return;
+            if (doc !== ownedDesignDocument() || !doc?.body || !isCurrentFileHtml()) return;
             doc.body.contentEditable = 'true';
             ensureDesignWhitespaceEditingStyle(doc);
             // Track that design panel was last focused (for Find scope in split mode)
@@ -11585,6 +12059,9 @@ if (isset($_GET['action'])) {
                 // A click inside Design starts a genuinely new selection. Toolbar
                 // clicks happen in the parent document and must keep the last range.
                 lastDesignSelectionRange = null;
+            });
+            doc.addEventListener('keydown', event => {
+                if (/^(?:Arrow|Home$|End$|Page(?:Up|Down)$)/.test(event.key)) lastDesignSelectionRange = null;
             });
             // Block text drag-and-drop in design panel (prevents accidental moves)
             doc.addEventListener('dragstart', function (e) { e.preventDefault(); });
@@ -12219,6 +12696,7 @@ if (isset($_GET['action'])) {
                         e.preventDefault();
                         e.stopPropagation();
                         const doSasaEdit = (rawText) => {
+                            if (doc !== ownedDesignDocument()) return;
                             const range = getSasaRange();
                             if (!range) { deactivateSasa(); return; }
                             // Strip SASA visual highlights from DOM BEFORE saving snapshot
@@ -12394,8 +12872,7 @@ if (isset($_GET['action'])) {
         function applyCodeToDesignPanel() {
             clearTimeout(designInputDebounceTimer);
             designInputDebounceTimer = null;
-            const iframe = document.getElementById('preview');
-            const doc = iframe && iframe.contentDocument;
+            const doc = ownedDesignDocument();
             if (!doc || !doc.body) return;
             const src = editor.getValue();
             const bodyMatch = /<body[^>]*>([\s\S]*)<\/body>/i.exec(src);
@@ -12417,7 +12894,8 @@ if (isset($_GET['action'])) {
                 return;
             }
             const iframe = document.getElementById('preview');
-            if (!iframe || !iframe.contentDocument || !iframe.contentDocument.body) return;
+            if (!iframe || !ownedDesignDocument()?.body) return;
+            const selection = captureDesignTextSelection(iframe.contentDocument);
             // Flush any pending design→code sync so CodeMirror is in sync
             flushPendingDesignSync();
             // Capture the very latest state (in case typing hasn't been snapshot-ted yet)
@@ -12489,6 +12967,7 @@ if (isset($_GET['action'])) {
             // Sync code editor scroll to match the design panel position
             syncCodeScrollToDesignScroll(restoreScrollY);
             focusDesignPanel(iframe);
+            restoreDesignTextSelection(iframe.contentDocument, selection);
         }
 
         function doRedoFromDesign() {
@@ -12499,7 +12978,8 @@ if (isset($_GET['action'])) {
                 return;
             }
             const iframe = document.getElementById('preview');
-            if (!iframe || !iframe.contentDocument || !iframe.contentDocument.body) return;
+            if (!iframe || !ownedDesignDocument()?.body) return;
+            const selection = captureDesignTextSelection(iframe.contentDocument);
             flushPendingDesignSync();
             if (designRedoStack.length === 0) {
                 doCodeHistoryUndoRedoFromDesign('redo');
@@ -12560,6 +13040,7 @@ if (isset($_GET['action'])) {
             // Sync code editor scroll to match the design panel position
             syncCodeScrollToDesignScroll(restoreScrollY);
             focusDesignPanel(iframe);
+            restoreDesignTextSelection(iframe.contentDocument, selection);
         }
 
         function focusDesignPanel(iframe) {
@@ -12587,7 +13068,7 @@ if (isset($_GET['action'])) {
 
         function applyUndoRedoToDesign(savedCodeScroll, savedIframeScroll) {
             const iframe = document.getElementById('preview');
-            const doc = iframe && iframe.contentDocument;
+            const doc = ownedDesignDocument();
             if (!doc || !doc.body || !editor || !isCurrentFileHtml()) return;
             const win = iframe.contentWindow;
             const scrollX = savedIframeScroll ? savedIframeScroll.x : (win.scrollX || 0);
@@ -12633,6 +13114,7 @@ if (isset($_GET['action'])) {
             if (!hsz || (kind === 'undo' && hsz.undo <= 0) || (kind === 'redo' && hsz.redo <= 0)) return false;
 
             const iframe = document.getElementById('preview');
+            const selection = captureDesignTextSelection(iframe?.contentDocument);
             const savedCodeScroll = editor.getScrollInfo ? editor.getScrollInfo() : null;
             const savedIframeScroll = iframe && iframe.contentWindow
                 ? { x: iframe.contentWindow.scrollX || 0, y: iframe.contentWindow.scrollY || 0 }
@@ -12648,6 +13130,7 @@ if (isset($_GET['action'])) {
             }
             isApplyingUndoRedo = false;
             applyUndoRedoToDesign(savedCodeScroll, savedIframeScroll);
+            restoreDesignTextSelection(iframe?.contentDocument, selection);
             recalcActiveTabDirtyFromEditor();
             lastDesignSnapshot = getDesignBodyHtml();
             return true;
@@ -12658,15 +13141,54 @@ if (isset($_GET['action'])) {
         // all external CSS/fonts finish loading (which can take 30+ seconds).
         window.__previewDOMReady = null;
         var _previewRequestSeq = 0;
+        let designPreviewOwner = null;
+
+        function ownedDesignDocument() {
+            if (!designPreviewOwner || designPreviewOwner.tabId !== activeTabId
+                || designPreviewOwner.file !== currentFile) return null;
+            const doc = document.getElementById('preview')?.contentDocument;
+            return doc === designPreviewOwner.doc ? doc : null;
+        }
 
         // When set, updatePreview will restore this scroll position after reload.
         var _pendingPreviewScroll = null;
 
-        function updatePreview() {
+        function reloadDesignPreview() {
+            flushPendingDesignSync(true);
+            const tab = tabs.find(item => item.id === activeTabId);
+            if (tab) tab.renderedPreview = null;
+            updatePreview(captureDesignTextSelection(ownedDesignDocument()));
+        }
+
+        function updatePreview(selection = null) {
             const iframe = document.getElementById('preview');
             const previewRequestId = ++_previewRequestSeq;
             const requestedFile = currentFile;
             const requestedTabId = activeTabId;
+            const sameRequest = () => previewRequestId === _previewRequestSeq &&
+                requestedTabId === activeTabId && requestedFile === currentFile;
+            const oldBody = designPreviewOwner?.doc.body;
+            if (oldBody) oldBody.contentEditable = 'false';
+            designPreviewOwner = null;
+            iframe.style.visibility = 'hidden';
+            if (editor) updateEditorSyntax();
+            clearTimeout(designInputDebounceTimer);
+            designInputDebounceTimer = null;
+            clearTimeout(previewDebounceTimer);
+            previewDebounceTimer = null;
+            lastDesignSelectionRange = null;
+
+            function activatePreview() {
+                const doc = iframe.contentDocument;
+                if (!sameRequest() || !doc?.body) return false;
+                designPreviewOwner = { tabId: requestedTabId, file: requestedFile, doc };
+                iframe.style.visibility = '';
+                if (isCurrentFileHtml()) {
+                    makeDesignEditable();
+                    restoreDesignTextSelection(doc, selection);
+                }
+                return true;
+            }
 
             // Files with a known path on disk → use PHP preview.
             // PHP strips scripts/loaders, rebuilds clean HTML, and serves it
@@ -12677,18 +13199,16 @@ if (isset($_GET['action'])) {
                 const previewToken = String(previewRequestId);
                 const scrollToRestore = _pendingPreviewScroll;
                 _pendingPreviewScroll = null;
-                const doEdit = (loadedUrl) => {
-                    if (done || previewRequestId !== _previewRequestSeq ||
-                        requestedTabId !== activeTabId || requestedFile !== currentFile) return;
-                    let actualUrl = (typeof loadedUrl === 'string') ? loadedUrl : '';
-                    if (!actualUrl) {
-                        try { actualUrl = iframe.contentWindow.location.href || ''; } catch (e) { actualUrl = ''; }
+                const htmlPreview = isCurrentFileHtml();
+                const doEdit = (doc) => {
+                    if (done || !sameRequest() || !doc || doc !== iframe.contentDocument) return;
+                    if (htmlPreview) {
+                        if (doc.getElementById('editor-preview-request')?.content !== previewToken) return;
+                    } else if (new URL(doc.URL).searchParams.get('previewToken') !== previewToken) {
+                        return;
                     }
-                    // A previous tab may finish DOMContentLoaded after this callback was
-                    // replaced. Ignore it unless the loaded document belongs to this request.
-                    if (actualUrl && actualUrl.indexOf('previewToken=' + previewToken) === -1) return;
+                    if (!activatePreview()) return;
                     done = true;
-                    if (isCurrentFileHtml()) makeDesignEditable();
                     // Dacă un tab de browser este deschis, ne asigurăm că iframe-ul lui rămâne pe URL-ul curent din tab
                     const frame = document.getElementById('browserFrame');
                     if (frame) {
@@ -12700,21 +13220,49 @@ if (isset($_GET['action'])) {
                         }
                     }
                     if (scrollToRestore && iframe.contentWindow) {
-                        iframe.contentWindow.scrollTo(scrollToRestore.x, scrollToRestore.y);
+                        iframe.contentWindow?.scrollTo(scrollToRestore.x, scrollToRestore.y);
                         // Retry after a short delay in case layout shifts from late-loading CSS
                         setTimeout(() => {
-                            if (iframe.contentWindow) iframe.contentWindow.scrollTo(scrollToRestore.x, scrollToRestore.y);
+                            if (sameRequest() && ownedDesignDocument() && iframe.contentWindow) {
+                                iframe.contentWindow.scrollTo(scrollToRestore.x, scrollToRestore.y);
+                            }
                         }, 50);
                     }
                 };
                 window.__previewDOMReady = doEdit;
-                iframe.onload = function () {
-                    let loadedUrl = '';
-                    try { loadedUrl = iframe.contentWindow.location.href || ''; } catch (e) { loadedUrl = ''; }
-                    doEdit(loadedUrl);
-                };
-                iframe.src = '?action=preview&file=' + encodeURIComponent(currentFile) +
+                iframe.onload = () => doEdit(iframe.contentDocument);
+                const previewUrl = '?action=preview&file=' + encodeURIComponent(requestedFile) +
                     '&t=' + Date.now() + '&previewToken=' + previewToken;
+
+                if (!htmlPreview) {
+                    iframe.removeAttribute('srcdoc');
+                    iframe.src = previewUrl;
+                    return;
+                }
+                const mount = (html) => {
+                    if (!sameRequest()) return;
+                    const marker = '<meta id="editor-preview-request" content="' + previewToken + '">';
+                    iframe.srcdoc = html.replace('<head>', '<head>' + marker);
+                };
+                const tab = tabs.find(item => item.id === requestedTabId);
+                if (tab?.renderedPreview && tab.renderedPreview.source === tab.originalContent) {
+                    mount(tab.renderedPreview.html);
+                } else {
+                    const source = tab?.originalContent;
+                    fetch(previewUrl, { signal: AbortSignal.timeout(10000) })
+                        .then(res => { if (!res.ok) throw new Error('HTTP ' + res.status); return res.text(); })
+                        .then(html => {
+                            if (!sameRequest()) return;
+                            if (tab && tab.originalContent === source) tab.renderedPreview = { source, html };
+                            mount(html);
+                        })
+                        .catch(error => {
+                            if (!sameRequest()) return;
+                            iframe.srcdoc = '<p>Previzualizarea nu a putut fi încărcată. Folosește „Reîncarcă preview”.</p>';
+                            iframe.style.visibility = '';
+                            console.error('Previzualizare:', error);
+                        });
+                }
                 return;
             }
 
@@ -12786,27 +13334,48 @@ if (isset($_GET['action'])) {
             const url = URL.createObjectURL(blob);
             const scrollToRestore2 = _pendingPreviewScroll;
             _pendingPreviewScroll = null;
+            window.__previewDOMReady = null;
             iframe.onload = () => {
-                makeDesignEditable();
+                if (!sameRequest() || iframe.contentWindow?.location.href !== url) return;
+                URL.revokeObjectURL(url);
+                if (!activatePreview()) return;
                 if (scrollToRestore2 && iframe.contentWindow) {
                     iframe.contentWindow.scrollTo(scrollToRestore2.x, scrollToRestore2.y);
                 }
-                URL.revokeObjectURL(url);
             };
+            iframe.removeAttribute('srcdoc');
             iframe.src = url;
         }
 
         function hideOverlay() {
             const ov = document.getElementById('startOverlay');
             if (ov) ov.style.display = 'none';
+            document.getElementById('roEnCheckLoader').hidden = true;
+            flushAutomaticNotices();
+            scheduleRecentArticlesCheck();
         }
 
         // ── Butonul „Trimite E-mail”: confirmare → monitor_index.py in fundal → fereastra cu ce a afisat scriptul ──
-        function showEmailConsole(title, text, color) {
-            let dlg = document.getElementById('emailConsoleDialog');
+        function emailConsoleIsVisible(prefix = '') {
+            const dialog = document.getElementById('emailConsoleDialog');
+            return !!dialog && dialog.style.display !== 'none' && dialog.querySelector('.ec-title').textContent.startsWith(prefix);
+        }
+
+        function queueAutomaticConsole(key, title, text, color) {
+            const id = 'automaticConsole-' + encodeURIComponent(key);
+            queueAutomaticNotice(key, () => showEmailConsole(title, text, color, id));
+        }
+
+        function finishEmailConsole(prefix, title, text, color) {
+            if (emailConsoleIsVisible(prefix)) showEmailConsole(title, text, color);
+            else queueAutomaticConsole(prefix, title, text, color);
+        }
+
+        function showEmailConsole(title, text, color, id = 'emailConsoleDialog') {
+            let dlg = document.getElementById(id);
             if (!dlg) {
                 dlg = document.createElement('div');
-                dlg.id = 'emailConsoleDialog';
+                dlg.id = id;
                 dlg.style.cssText = 'position:fixed;inset:0;z-index:100002;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,.55)';
                 dlg.innerHTML =
                     '<div style="width:min(860px,calc(100% - 32px));max-height:85vh;display:flex;flex-direction:column;background:#1e1e1e;border:1px solid #444;border-radius:10px;box-shadow:0 20px 60px rgba(0,0,0,.6)">' +
@@ -12816,7 +13385,11 @@ if (isset($_GET['action'])) {
                     '<pre class="ec-body" style="margin:0;padding:16px 18px;overflow:auto;white-space:pre-wrap;word-break:break-word;' +
                     'font:15px/1.5 Consolas,\'Courier New\',monospace"></pre></div>';
                 document.body.appendChild(dlg);
-                const close = function () { if (!dlg.dataset.busy) dlg.style.display = 'none'; };
+                const close = function () {
+                    if (dlg.dataset.busy) return;
+                    if (id === 'emailConsoleDialog') dlg.style.display = 'none';
+                    else dlg.remove();
+                };
                 dlg.querySelector('.ec-close').onclick = close;
                 dlg.addEventListener('click', function (e) { if (e.target === dlg) close(); });
             }
@@ -12911,6 +13484,39 @@ if (isset($_GET['action'])) {
 
         // ── Butonul „Translate”: gaseste articolele din ro/ netraduse → confirmare → TRADUCE TOT - automat.py in fundal
         //    → fereastra cu jurnalul scriptului, actualizat in timp real, pana la final ──
+        function confirmTranslateCleanup(folders) {
+            const dialog = document.createElement('dialog');
+            dialog.style.cssText = 'width:min(580px,calc(100vw - 32px));max-height:80vh;padding:22px;border:1px solid #536480;border-radius:12px;background:#1f2330;color:#f1f5f9;font:15px/1.5 system-ui';
+            dialog.innerHTML =
+                '<h2 style="margin:0 0 12px;font-size:19px">Ștergi fișierele HTML înainte de traducere?</h2>' +
+                '<p style="margin:0 0 12px">Fișierele de mai jos se șterg imediat ce apeși butonul roșu. Subfolderele și fișierele din ele sunt păstrate.</p>' +
+                '<div class="cleanup-files" style="max-height:40vh;overflow:auto;overflow-wrap:anywhere"></div>' +
+                '<form method="dialog" style="display:flex;justify-content:flex-end;gap:12px;margin-top:18px">' +
+                '<button class="btn" value="cancel" autofocus>Anulează</button>' +
+                '<button class="btn" value="delete" style="background:#991b1b;color:white">Da, șterge HTML-urile</button>' +
+                '</form>';
+            const list = dialog.querySelector('.cleanup-files');
+            for (const [folder, files] of Object.entries(folders)) {
+                const heading = document.createElement('strong');
+                heading.textContent = 'C:\\Folder1\\' + folder;
+                const names = document.createElement('ul');
+                for (const name of Object.keys(files).sort()) {
+                    const item = document.createElement('li');
+                    item.textContent = name;
+                    names.appendChild(item);
+                }
+                list.append(heading, names);
+            }
+            document.body.appendChild(dialog);
+            return new Promise(resolve => {
+                dialog.addEventListener('close', () => {
+                    dialog.remove();
+                    resolve(dialog.returnValue === 'delete');
+                }, { once: true });
+                dialog.showModal();
+            });
+        }
+
         function confirmTranslateDialog(files) {
             return new Promise(function (resolve) {
                 const old = document.getElementById('translateConfirmDialog');
@@ -12927,7 +13533,7 @@ if (isset($_GET['action'])) {
                     '<div style="padding:8px 22px 4px;color:#94a3b8;font-size:14px">Pornești traducerea în engleză pentru:</div>' +
                     '<div style="margin:10px 22px 4px;padding:12px 16px;max-height:240px;overflow:auto;background:#161a24;border:1px solid #2f3646;border-left:4px solid #0891b2;border-radius:8px;color:#e2e8f0;font:14px/1.7 Consolas,monospace">' +
                     files.map(function (f) { return esc(f); }).join('<br>') + '</div>' +
-                    '<div style="padding:10px 22px 0;color:#94a3b8;font-size:13px">Backup, traducere, Pasul 0–5, apoi fișierele ajung în <code style="color:#cbd5e1">c:\\Folder1\\fisiere_html</code> (golit înainte de Pasul 5).</div>' +
+                    '<div style="padding:10px 22px 0;color:#94a3b8;font-size:13px">Backup, traducere, Pasul 0–5, apoi fișierele ajung în <code style="color:#cbd5e1">c:\\Folder1\\fisiere_html</code>.</div>' +
                     '<div style="display:flex;justify-content:flex-end;gap:10px;padding:18px 22px 20px">' +
                     '<button type="button" class="tcf-cancel" style="padding:9px 20px;border-radius:8px;border:1px solid #475066;background:transparent;color:#e2e8f0;font-size:15px;cursor:pointer">Anulează</button>' +
                     '<button type="button" class="tcf-ok" style="padding:9px 22px;border-radius:8px;border:0;background:#0891b2;color:#fff;font-size:15px;font-weight:600;cursor:pointer">OK</button>' +
@@ -12939,6 +13545,7 @@ if (isset($_GET['action'])) {
                     resolve(val);
                 };
                 const onKey = function (e) {
+                    if (dlg.style.display === 'none') return;
                     if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); done(false); }
                     else if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); done(true); }
                 };
@@ -12963,7 +13570,7 @@ if (isset($_GET['action'])) {
                 if (r.done) {
                     _translatePollTimer = null;
                     if (btn) { btn.disabled = false; btn.style.opacity = ''; }
-                    showEmailConsole(r.success ? 'Translate — gata ✓ (design nou + publicat în ro/en și pe FTP)' : 'Translate — oprit ✗',
+                    finishEmailConsole('Translate', r.success ? 'Translate — gata ✓ (design nou + publicat în ro/en și pe FTP)' : 'Translate — oprit ✗',
                         text + '\n>>>', r.success ? '#38bdf8' : '#f87171');
                 } else {
                     if (visible) {
@@ -13066,9 +13673,9 @@ if (isset($_GET['action'])) {
                         }));
                     } catch (_) { }
                 }
-                showEmailConsole(result.ok ? 'RSS — gata' : 'RSS — eroare', result.log || result.error, result.ok ? '#4ade80' : '#f87171');
+                finishEmailConsole('RSS', result.ok ? 'RSS — gata' : 'RSS — eroare', result.log || result.error, result.ok ? '#4ade80' : '#f87171');
             } catch (error) {
-                showEmailConsole('RSS — eroare', error.message, '#f87171');
+                finishEmailConsole('RSS', 'RSS — eroare', error.message, '#f87171');
             } finally {
                 finished = true;
                 clearInterval(ticker);
@@ -13171,7 +13778,7 @@ if (isset($_GET['action'])) {
                     try { await categoryPairSyncPromise; } catch (_) { }
                     await new Promise(resolve => setTimeout(resolve, 0));
                 }
-                try { await syncCategoryPairs([], true); }
+                try { await syncCategoryPairs([], true, true); }
                 catch (e) {
                     status.textContent += ' Reverificarea automata nu a raspuns: ' + e.message;
                     status.style.color = '#fcd18b';
@@ -13214,19 +13821,20 @@ if (isset($_GET['action'])) {
             }
         }
 
-        function presentCategoryPairReport(result, force) {
-            // In fluxul articolului nou, raportul RO-EN este prezentat numai la minutul al doilea.
-            const newArticleFlow = window.newArticleIdentityWorkflow;
-            if (newArticleFlow && Date.now() < newArticleFlow.pairCheckAt) return;
-            if (document.getElementById('dateDuplicatesDialog') || document.getElementById('dateDupFileDialog')) {
-                window.pendingStartupCategoryPairReport = { result, force };
-                if (!window.pendingCategoryPairObserver) {
-                    window.pendingCategoryPairObserver = new MutationObserver(() => flushPendingCategoryPairReport());
-                    window.pendingCategoryPairObserver.observe(document.body, { childList: true });
-                }
-                return;
-            }
-            if (postponeValidation('category-pairs', () => syncCategoryPairs([], force))) return;
+        let pendingCategoryPairForce = false;
+
+        function queueCategoryPairReport(result, force) {
+            pendingCategoryChanges(result.changes);
+            const newFiles = window.newArticleIdentityWorkflow?.newFiles || [];
+            pendingCategoryPairForce ||= force;
+            queueAutomaticNotice('category-pairs', () => {
+                const showForce = pendingCategoryPairForce;
+                pendingCategoryPairForce = false;
+                return presentCategoryPairReport(result, showForce, newFiles);
+            });
+        }
+
+        function presentCategoryPairReport(result, force, newFiles = window.newArticleIdentityWorkflow?.newFiles || []) {
             const orphanedNewRoFiles = (result.issues || []).map(issue => {
                 const match = String(issue).match(/^(ro\/[^:]+):/i);
                 return match && /nicio categorie/i.test(issue) && /corespondent\s+EN\s+valid.*FLAGS/i.test(issue)
@@ -13240,7 +13848,7 @@ if (isset($_GET['action'])) {
             const pendingRoArticles = readPendingRoTranslations();
             const newArticleFiles = new Set([
                 ...Object.keys(pendingRoArticles),
-                ...(((newArticleFlow && newArticleFlow.newFiles) || []).map(file => String(file).toLowerCase()))
+                ...newFiles.map(file => String(file).toLowerCase())
             ]);
             const dueRoReminders = Object.values(pendingRoArticles).filter(item =>
                 !item.reminderShownAt && Date.now() >= Number(item.detectedAt || 0) + 2 * 60 * 60 * 1000
@@ -13266,7 +13874,7 @@ if (isset($_GET['action'])) {
                 return true;
             });
             let pendingChanged = false;
-            if (force) {
+            if (force || dueRoReminders.length) {
                 for (const issue of issues) {
                     const unpaired = String(issue).match(/^(ro\/[^:]+):.*corespondent\s+EN\s+valid/i);
                     const pending = unpaired && pendingRoArticles[unpaired[1].toLowerCase()];
@@ -13276,7 +13884,10 @@ if (isset($_GET['action'])) {
                         pendingChanged = true;
                     }
                 }
-                if (pendingChanged) writePendingRoTranslations(pendingRoArticles);
+                if (pendingChanged) {
+                    writePendingRoTranslations(pendingRoArticles);
+                    schedulePendingRoTranslationReview();
+                }
             }
             const proposals = (result.proposals || []).filter(proposal => {
                 const roArticle = proposal.ro_article ? 'ro/' + String(proposal.ro_article).toLowerCase() : '';
@@ -13422,7 +14033,10 @@ if (isset($_GET['action'])) {
                 title.onpointermove = e => { dialog.style.left = Math.max(0, Math.min(innerWidth - 80, rect.left + e.clientX - x)) + 'px'; dialog.style.top = Math.max(0, Math.min(innerHeight - 50, rect.top + e.clientY - y)) + 'px'; };
                 title.onpointerup = title.onpointercancel = () => { title.onpointermove = null; };
             };
-            document.body.appendChild(dialog); dialog.showModal();
+            dialog.addEventListener('cancel', event => { event.preventDefault(); closeButton.click(); });
+            document.body.appendChild(dialog);
+            dialog.showModal();
+            return dialog;
         }
         let lastCategoryPairRun = 0;
         window.lastCategoryPairStamp = null;   // amprenta site-ului la ultima verificare RO–EN
@@ -13433,18 +14047,18 @@ if (isset($_GET['action'])) {
             } catch (_) { return null; }
         }
         const categoryPairApplying = new Set(); // propunerile la care s-a apăsat OK și încă se aplică
-        async function syncCategoryPairs(applyIds, force) {
+        async function syncCategoryPairs(applyIds, force, manual = false) {
             const applying = !!(applyIds && applyIds.length);
             if (categoryPairSyncPromise) {
                 // O verificare simplă rulează deja: o verificare nouă nu mai e necesară, dar un OK
                 // (aplicare) trebuie trimis după ea, altfel s-ar pierde.
                 if (!applying) return categoryPairSyncPromise;
                 try { await categoryPairSyncPromise; } catch (_) { }
-                if (categoryPairSyncPromise) return syncCategoryPairs(applyIds, force);
+                if (categoryPairSyncPromise) return syncCategoryPairs(applyIds, force, manual);
             }
             window.categoryPairSyncRunning = true;
-            const finishLoading = beginRoEnCheck(applying
-                ? 'Aplic modificările RO–EN…' : 'Verific corespondențele RO–EN…');
+            const finishLoading = (manual || applying) ? beginRoEnCheck(applying
+                ? 'Aplic modificările RO–EN…' : 'Verific corespondențele RO–EN…') : null;
             categoryPairSyncPromise = (async () => {
                 const stampAtStart = await getSiteStamp();
                 const exclude = tabs.filter(t => t.isDirty || (t.id === activeTabId && editor && normalizeHtmlForSyncCompare(editor.getValue()) !== normalizeHtmlForSyncCompare(t.originalContent))).map(t => t.filePath).filter(Boolean);
@@ -13474,6 +14088,7 @@ if (isset($_GET['action'])) {
                 } while (result.busy);
                 lastCategoryPairRun = Date.now();
                 if (!result.ok) throw new Error(result.error || 'Verificarea RO–EN a eșuat');
+                automaticNotices.delete('category-pairs-error');
                 // după o aplicare, fișierele s-au schimbat chiar acum: iau amprenta de după
                 window.lastCategoryPairStamp = applying ? await getSiteStamp() : stampAtStart;
                 if (applying) {
@@ -13485,7 +14100,14 @@ if (isset($_GET['action'])) {
                 }
                 await registerUnpairedRoFlagsFromIssues(result);
                 await refreshPendingRoTranslations();
-                presentCategoryPairReport(result, force || applying);
+                if ((manual || applying) && automaticNoticeIdle() && document.getElementById('categoryPairReport')?.open) {
+                    automaticNotices.delete('category-pairs');
+                    pendingCategoryPairForce = false;
+                    const element = presentCategoryPairReport(result, true);
+                    if (element && activeAutomaticNotice?.key === 'category-pairs') activeAutomaticNotice.element = element;
+                } else {
+                    queueCategoryPairReport(result, force || applying);
+                }
                 for (const change of result.changes || []) {
                     const tab = findTabByPath(change.file);
                     if (!tab || tab.isDirty) continue;
@@ -13503,12 +14125,11 @@ if (isset($_GET['action'])) {
             finally {
                 categoryPairSyncPromise = null;
                 window.categoryPairSyncRunning = false;
-                finishLoading();
+                finishLoading?.();
             }
         }
         async function checkIdleCategoryPairs() {
-            if (!window.articleStartupChecksReady) return;
-            if (tabs.some(t => t.type !== 'browser' && (t.filePath || t.fileName))) return;
+            if (!window.articleStartupChecksReady || !automaticNoticeIdle()) return;
             if (categoryPairSyncPromise || _translatePollTimer || rssGenerating || document.hidden) return;
             // cât timp fereastra cu propuneri e deschisă, nu o redesenez pe sub mâna utilizatorului
             if (document.getElementById('categoryPairReport')) return;
@@ -13516,7 +14137,7 @@ if (isset($_GET['action'])) {
             // vreun fișier din Principal/ro sau /en (amprenta) sau, oricum, o dată la 10 minute.
             const stamp = await getSiteStamp();
             if (stamp && stamp === window.lastCategoryPairStamp && Date.now() - lastCategoryPairRun < 600000) return;
-            if (categoryPairSyncPromise) return;
+            if (categoryPairSyncPromise || !automaticNoticeIdle()) return;
             syncCategoryPairs().catch(console.error);
         }
         setInterval(checkIdleCategoryPairs, 10000);
@@ -13528,65 +14149,97 @@ if (isset($_GET['action'])) {
             if (btn && btn.disabled) return;
             if (btn) { btn.disabled = true; btn.style.opacity = '.6'; }
             const enable = function () { if (btn) { btn.disabled = false; btn.style.opacity = ''; } };
-            showEmailConsole('Translate', 'Sincronizez categoriile RO–EN înainte de traducere…', '#facc15');
-            try { await syncCategoryPairs(); } catch (e) { enable(); showEmailConsole('Translate — eroare de sincronizare', e.message, '#f87171'); return; }
-            showEmailConsole('Translate', 'Caut articolele din ro/ care nu sunt traduse în en/...', '#facc15');
-            const initialPanel = document.getElementById('emailConsoleDialog');
-            if (initialPanel) {
-                const loader = document.createElement('progress');
-                loader.style.cssText = 'width:95%;height:16px;margin:12px 2.5%';
-                initialPanel.appendChild(loader);
-            }
-            let info;
-            try {
-                let cursor = 0;
-                const started = Date.now();
-                do {
-                    const response = await fetch('?action=translateSiteCheck&cursor=' + cursor, { cache: 'no-store' });
-                    const body = await response.text();
-                    try { info = JSON.parse(body); }
-                    catch (_) { throw new Error('Serverul a trimis un răspuns invalid (HTTP ' + response.status + '). Verifică jurnalul PHP; scanarea poate fi reluată.'); }
-                    if (!info.ok) break;
-                    cursor = info.next;
-                    const percent = info.total ? Math.round(cursor * 100 / info.total) : 100;
-                    const remaining = cursor ? Math.ceil((Date.now() - started) / 1000 * (info.total - cursor) / cursor) : null;
-                    showEmailConsole('Translate — verificare ' + percent + '%',
-                        'Verificate: ' + cursor + ' / ' + info.total + '\nDeja traduse: ' + info.translated +
-                        '\nTimp rămas estimat: ' + (remaining === null ? 'se calculează…' : remaining + ' secunde'), '#facc15');
-                    const panel = document.getElementById('emailConsoleDialog');
-                    if (panel) {
-                        let bar = panel.querySelector('progress');
-                        if (!bar) { bar = document.createElement('progress'); bar.style.cssText = 'width:95%;height:16px;margin:12px 2.5%'; panel.appendChild(bar); }
-                        bar.max = info.total || 1; bar.value = cursor;
+            showEmailConsole('Translate', 'Caut cel mai recent articol RO fără corespondent EN în FLAGS…', '#facc15');
+            let info, cleanup = null;
+            const start = async function () {
+                try {
+                    const response = await fetch('?action=translateSiteStart', {
+                        method: 'POST',
+                        body: new URLSearchParams({ files: JSON.stringify(info.files), resume: info.resume ? '1' : '0' })
+                    });
+                    const result = await response.json();
+                    if ((!response.ok || !result.ok) && !result.running) {
+                        throw new Error(result.error || 'Eroare necunoscută.');
                     }
-                } while (!info.done);
-            }
-            catch (e) { enable(); showEmailConsole('Translate — eroare', 'Nu pot contacta serverul: ' + e.message, '#f87171'); return; }
-            if (!info.ok) { enable(); showEmailConsole('Translate — eroare', info.error || 'Eroare necunoscută.', '#f87171'); return; }
-            if (info.running) { showEmailConsole('Translate — rulează…', 'Traducerea rulează deja.', '#facc15'); pollTranslateLog(); return; }
-            if (!info.files || !info.files.length) {
+                    const message = info.resume ? 'Reiau rularea întreruptă…' : 'Pornesc scriptul…';
+                    showEmailConsole('Translate — rulează…', message, '#facc15');
+                    pollTranslateLog();
+                } catch (error) {
+                    enable();
+                    finishEmailConsole('Translate', 'Translate — eroare', error.message, '#f87171');
+                }
+            };
+            try {
+                const response = await fetch('?action=translateSiteCheck', { cache: 'no-store' });
+                info = await response.json();
+                if (!response.ok || !info.ok) throw new Error(info.error || 'Nu pot verifica articolele RO.');
+                if (info.running) {
+                    if (emailConsoleIsVisible('Translate')) showEmailConsole('Translate — rulează…', 'Traducerea rulează deja.', '#facc15');
+                    pollTranslateLog();
+                    return;
+                }
+                if (!info.files.length) {
+                    enable();
+                    finishEmailConsole('Translate', 'Translate', 'Toate articolele RO au un corespondent EN în FLAGS.', '#4ade80');
+                    return;
+                }
+                if (info.resume) {
+                    await start();
+                    return;
+                }
+                const foldersResponse = await fetch('?action=translateSiteFolders', { cache: 'no-store' });
+                const folders = await foldersResponse.json();
+                if (!foldersResponse.ok || !folders.ok) throw new Error(folders.error || 'Nu pot verifica folderele de lucru.');
+                if (folders.running) {
+                    pollTranslateLog();
+                    return;
+                }
+                if (Object.keys(folders.folders).length) cleanup = folders.folders;
+            } catch (error) {
                 enable();
-                showEmailConsole('Translate', 'Toate articolele din ro/ sunt deja traduse în en/.\nNu am nimic de făcut.', '#4ade80');
+                finishEmailConsole('Translate', 'Translate — eroare', error.message, '#f87171');
                 return;
             }
-            const dlg0 = document.getElementById('emailConsoleDialog');
-            if (dlg0) dlg0.style.display = 'none';
-            // Confirma lista exacta indiferent daca exista o publicare salvata dintr-o rulare veche.
-            if (!await confirmTranslateDialog(info.files)) {
+            if (cleanup) {
+                if (!await confirmTranslateCleanup(cleanup)) {
+                    enable();
+                    if (emailConsoleIsVisible('Translate')) document.getElementById('emailConsoleDialog').style.display = 'none';
+                    return;
+                }
+                try {
+                    const response = await fetch('?action=translateSiteCleanup', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify(cleanup)
+                    });
+                    const result = await response.json();
+                    if (!response.ok || !result.ok) throw new Error(result.error || 'Ștergerea fișierelor HTML a eșuat.');
+                } catch (error) {
+                    enable();
+                    finishEmailConsole('Translate', 'Translate - eroare', error.message, '#f87171');
+                    return;
+                }
+            }
+
+            // Confirmă lista exactă. Dacă fereastra a fost închisă, confirmarea așteaptă în coadă.
+            let confirmed;
+            if (emailConsoleIsVisible('Translate')) {
+                document.getElementById('emailConsoleDialog').style.display = 'none';
+                confirmed = await confirmTranslateDialog(info.files);
+            } else {
+                confirmed = await new Promise(resolve => {
+                    queueAutomaticNotice('translate-confirmation', () => {
+                        confirmTranslateDialog(info.files).then(resolve);
+                        return document.getElementById('translateConfirmDialog');
+                    });
+                });
+            }
+            if (!confirmed) {
                 enable();
                 showEmailConsole('Translate', 'Traducerea a fost anulată.', '#94a3b8');
                 return;
             }
-            let r;
-            try {
-                r = await (await fetch('?action=translateSiteStart', {
-                    method: 'POST',
-                    body: new URLSearchParams({ files: JSON.stringify(info.files) })
-                })).json();
-            } catch (e) { enable(); showEmailConsole('Translate — eroare', 'Eroare: ' + e.message, '#f87171'); return; }
-            if (!r.ok && !r.running) { enable(); showEmailConsole('Translate — eroare', r.error || 'Eroare necunoscută.', '#f87171'); return; }
-            showEmailConsole('Translate — rulează…', 'Pornesc scriptul...\n(poți închide fereastra; traducerea merge mai departe)', '#facc15');
-            pollTranslateLog();
+            await start();
         }
 
         // „Continua la editor” fara niciun fisier deschis: pregateste o pagina goala editabila
@@ -13612,6 +14265,9 @@ if (isset($_GET['action'])) {
             if (ov) {
                 ov.style.display = 'flex';
                 renderRecentFiles();
+                scheduleRecentArticlesCheck();
+                flushHomepageIndexNotices();
+                flushAutomaticNotices();
             }
         }
 
@@ -13665,6 +14321,43 @@ if (isset($_GET['action'])) {
             } catch (e) {
                 return false;
             }
+        }
+
+        function captureDesignTextSelection(doc) {
+            const selection = doc?.defaultView?.getSelection();
+            if (!selection?.rangeCount) return null;
+            const range = selection.getRangeAt(0);
+            if (!isUsableDesignRange(range, doc)) return null;
+            const text = range.toString();
+            if (!text) return null;
+            const before = doc.createRange();
+            before.setStart(doc.body, 0);
+            before.setEnd(range.startContainer, range.startOffset);
+            const backward = selection.anchorNode === range.endContainer && selection.anchorOffset === range.endOffset;
+            return { text, start: before.toString().length, backward };
+        }
+
+        function restoreDesignTextSelection(doc, bookmark) {
+            if (!doc?.body || !bookmark) return false;
+            const range = findTextRangeInNode(doc, doc.body, bookmark.text, bookmark.start);
+            if (!range) return false;
+            const sel = doc.defaultView.getSelection();
+            if (bookmark.backward) {
+                sel.setBaseAndExtent(range.endContainer, range.endOffset, range.startContainer, range.startOffset);
+            } else {
+                sel.setBaseAndExtent(range.startContainer, range.startOffset, range.endContainer, range.endOffset);
+            }
+            rememberDesignSelectionRange(doc.defaultView, doc);
+            return true;
+        }
+
+        function keepDesignSelectionOnButtonPress(event) {
+            if (event.button !== 0 || !event.target.closest('button:not(:disabled)') || viewMode === 'code') return;
+            const doc = document.getElementById('preview').contentDocument;
+            const selected = doc?.defaultView?.getSelection();
+            if (!selected?.rangeCount || !isUsableDesignRange(selected.getRangeAt(0), doc)) return;
+            rememberDesignSelectionRange(doc.defaultView, doc);
+            event.preventDefault();
         }
 
         function rememberDesignSelectionRange(win, doc) {
@@ -14800,6 +15493,111 @@ if (isset($_GET['action'])) {
             return true;
         }
 
+        function selectedTextRuns(doc, range) {
+            const root = range.commonAncestorContainer;
+            const walker = doc.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+            const runs = [];
+            for (let node = root.nodeType === Node.TEXT_NODE ? root : walker.nextNode(); node; node = walker.nextNode()) {
+                const textRange = doc.createRange();
+                textRange.selectNodeContents(node);
+                if (!rangesOverlap(range, textRange)) continue;
+                const start = node === range.startContainer ? range.startOffset : 0;
+                const end = node === range.endContainer ? range.endOffset : node.length;
+                // The selected part of a text node may be just the space after an italic phrase.
+                if (node.data.slice(start, end).trim()) runs.push({ node, start, end });
+            }
+            return runs;
+        }
+
+        function splitItalicBlock(doc, block, range, remove) {
+            const before = doc.createRange();
+            before.selectNodeContents(block);
+            before.setEnd(range.startContainer, range.startOffset);
+            const after = doc.createRange();
+            after.selectNodeContents(block);
+            after.setStart(range.endContainer, range.endOffset);
+
+            let selected = range.cloneContents();
+            let ancestor = range.commonAncestorContainer;
+            if (ancestor.nodeType === Node.TEXT_NODE) ancestor = ancestor.parentElement;
+            // cloneContents omits common parents below the block. They may carry bold or a link.
+            for (; ancestor !== block; ancestor = ancestor.parentElement) {
+                const wrapper = ancestor.cloneNode(false);
+                wrapper.appendChild(selected);
+                selected = doc.createDocumentFragment();
+                selected.appendChild(wrapper);
+            }
+
+            Array.from(selected.querySelectorAll('em, i, [style]')).reverse().forEach(el => {
+                if (el.style.fontStyle) {
+                    el.style.removeProperty('font-style');
+                    if (!el.style.length) el.removeAttribute('style');
+                }
+                if (!el.matches('em, i') || !el.textContent) return;
+                if (el.attributes.length) {
+                    const span = doc.createElement('span');
+                    for (const attr of el.attributes) span.setAttribute(attr.name, attr.value);
+                    span.append(...el.childNodes);
+                    el.replaceWith(span);
+                } else {
+                    el.replaceWith(...el.childNodes);
+                }
+            });
+            if (!remove) {
+                const em = doc.createElement('em');
+                em.appendChild(selected);
+                selected = em;
+            }
+
+            const parts = [before.cloneContents(), selected, after.cloneContents()];
+            // Keep a single anchor ID when an element is split across the selection boundary.
+            const ids = new Set();
+            for (const part of parts) {
+                for (const el of part.querySelectorAll('[id]')) {
+                    if (ids.has(el.id)) el.removeAttribute('id');
+                    else ids.add(el.id);
+                }
+            }
+            block.replaceChildren(...parts);
+        }
+
+        function toggleSelectedItalic(doc, range, bookmark) {
+            const isItalic = node => /^(?:italic|oblique)/i.test(doc.defaultView.getComputedStyle(node.parentElement).fontStyle);
+            const runs = selectedTextRuns(doc, range);
+            if (!runs.length) return false;
+            const remove = runs.every(run => isItalic(run.node));
+            const common = getCommonInlineFormattingBlock(range);
+            const blocks = common ? [common] : getSelectedTextBlocks(doc, range);
+            if (!blocks.length) return false;
+            const selections = blocks.map(block => ({ block, range: makeRangeInsideBlock(doc, range, block) }));
+            for (const selection of selections) {
+                if (rangeHasText(selection.range)) splitItalicBlock(doc, selection.block, selection.range, remove);
+            }
+
+            if (restoreDesignTextSelection(doc, bookmark) && remove) {
+                const range = doc.defaultView.getSelection().getRangeAt(0);
+                for (const { node, start, end } of selectedTextRuns(doc, range)) {
+                    // Italic may also be inherited from a styled paragraph or another ancestor.
+                    if (!isItalic(node)) continue;
+                    if (end < node.length) node.splitText(end);
+                    const text = start ? node.splitText(start) : node;
+                    const upright = doc.createElement('span');
+                    upright.style.fontStyle = 'normal';
+                    text.before(upright);
+                    upright.appendChild(text);
+                }
+                restoreDesignTextSelection(doc, bookmark);
+            }
+            return true;
+        }
+
+        function finishDesignFormatting(doc, bookmark) {
+            restoreDesignTextSelection(doc, bookmark);
+            syncFromDesign();
+            lastDesignSnapshot = getDesignBodyHtml();
+            updatePropertiesPanelFromSelection();
+        }
+
         function toggleInlineFormat(kind) {
             // Push the current body state BEFORE the change so undo can revert it
             designPushCurrentState();
@@ -14807,16 +15605,19 @@ if (isset($_GET['action'])) {
             const info = getDesignSelectionRange();
             if (info && !info.range.collapsed) {
                 const { doc, sel, range } = info;
+                const bookmark = captureDesignTextSelection(doc);
+                if (kind === 'italic' && bookmark && toggleSelectedItalic(doc, range, bookmark)) {
+                    finishDesignFormatting(doc, bookmark);
+                    return;
+                }
                 if (toggleInlineFormatAcrossBlocks(doc, sel, range, tagName)) {
-                    syncFromDesign();
-                    lastDesignSnapshot = getDesignBodyHtml();
+                    finishDesignFormatting(doc, bookmark);
                     return;
                 }
                 const wholeSelectionBlock = getWholeSelectionInlineFormattingBlock(doc, range);
                 if (wholeSelectionBlock) {
                     toggleWholeBlockInlineFormat(doc, sel, wholeSelectionBlock, tagName);
-                    syncFromDesign();
-                    lastDesignSnapshot = getDesignBodyHtml();
+                    finishDesignFormatting(doc, bookmark);
                     return;
                 }
                 const selectedBlocks = getSelectedTextBlocks(doc, range);
@@ -14826,8 +15627,7 @@ if (isset($_GET['action'])) {
                     if (rangeHasText(blockRange)) {
                         if (selectionCoversWholeBlockText(blockRange, block)) {
                             toggleWholeBlockInlineFormat(doc, sel, block, tagName);
-                            syncFromDesign();
-                            lastDesignSnapshot = getDesignBodyHtml();
+                            finishDesignFormatting(doc, bookmark);
                             return;
                         }
                         if (selectedBlockTextNodesHaveFormat(doc, blockRange, tagName)) {
@@ -14840,8 +15640,7 @@ if (isset($_GET['action'])) {
                             newRange.selectNodeContents(wrapper);
                             sel.addRange(newRange);
                         }
-                        syncFromDesign();
-                        lastDesignSnapshot = getDesignBodyHtml();
+                        finishDesignFormatting(doc, bookmark);
                         return;
                     }
                 }
@@ -14883,6 +15682,8 @@ if (isset($_GET['action'])) {
                     newRange.selectNodeContents(wrapper);
                     sel.addRange(newRange);
                 }
+                finishDesignFormatting(doc, bookmark);
+                return;
             } else {
                 const el = getDesignSelection();
                 if (!el) return;
@@ -14904,7 +15705,7 @@ if (isset($_GET['action'])) {
         }
 
         // Helper: find a text range inside a node that matches the given text
-        function findTextRangeInNode(doc, container, searchText) {
+        function findTextRangeInNode(doc, container, searchText, startIndex = null) {
             if (!searchText || !container) return null;
             const walker = doc.createTreeWalker(container, NodeFilter.SHOW_TEXT, null);
             let accumulated = '';
@@ -14914,8 +15715,8 @@ if (isset($_GET['action'])) {
                 textNodes.push({ node: tNode, start: accumulated.length });
                 accumulated += tNode.nodeValue;
             }
-            const idx = accumulated.indexOf(searchText);
-            if (idx === -1) return null;
+            const idx = startIndex === null ? accumulated.indexOf(searchText) : startIndex;
+            if (idx === -1 || !accumulated.startsWith(searchText, idx)) return null;
             const endIdx = idx + searchText.length;
             let startNode = null, startOffset = 0, endNode = null, endOffset = 0;
             for (let i = 0; i < textNodes.length; i++) {
@@ -15045,6 +15846,7 @@ if (isset($_GET['action'])) {
             const info = getDesignSelectionRange();
             if (info && !info.range.collapsed) {
                 const { doc, sel, range } = info;
+                const selection = captureDesignTextSelection(doc);
                 const selectedText = range.toString();
                 const normSel = s => String(s || '').replace(/ /g, ' ').replace(/\s+/g, ' ').trim();
                 let ancestor = range.commonAncestorContainer;
@@ -15091,13 +15893,7 @@ if (isset($_GET['action'])) {
                     targetBlock = demoteHeadingForTextClass(targetBlock, value);
                     targetBlock.className = value;
                     unwrapFormattingSpans(targetBlock);
-                    syncFromDesign();
-                    lastDesignSnapshot = getDesignBodyHtml();
-                    const newRange = doc.createRange();
-                    newRange.selectNodeContents(targetBlock);
-                    sel.removeAllRanges();
-                    sel.addRange(newRange);
-                    rememberDesignSelectionRange(doc.defaultView, doc);
+                    finishDesignFormatting(doc, selection);
                     return;
                 }
 
@@ -15128,22 +15924,13 @@ if (isset($_GET['action'])) {
                         targetBlock.removeAttribute('class');
                         targetBlock.removeAttribute('data-orig-class');
                     }
-                    syncFromDesign();
-                    lastDesignSnapshot = getDesignBodyHtml();
-                    // CSS applies immediately to the live DOM; keep the body and selection intact.
-                    const newRange = doc.createRange();
-                    newRange.selectNodeContents(targetBlock);
-                    sel.removeAllRanges();
-                    sel.addRange(newRange);
-                    rememberDesignSelectionRange(doc.defaultView, doc);
+                    finishDesignFormatting(doc, selection);
                     return;
                 }
 
                 // Din listă, câteva cuvinte dintr-un paragraf → doar ele primesc clasa nouă
                 if (fromDropdown && value && applyClassToPartialSelection(doc, sel, range, value)) {
-                    syncFromDesign();
-                    lastDesignSnapshot = getDesignBodyHtml();
-                    rememberDesignSelectionRange(doc.defaultView, doc);
+                    finishDesignFormatting(doc, selection);
                     return;
                 }
 
@@ -15207,9 +15994,7 @@ if (isset($_GET['action'])) {
                             }
                             b.normalize();
                         });
-                        syncFromDesign();
-                        lastDesignSnapshot = getDesignBodyHtml();
-                        rememberDesignSelectionRange(doc.defaultView, doc);
+                        finishDesignFormatting(doc, selection);
                         return;
                     }
                     // Partial selection within a single block → wrap only the selected words.
@@ -15236,6 +16021,8 @@ if (isset($_GET['action'])) {
                         sel.addRange(r);
                     }
                 }
+                finishDesignFormatting(doc, selection);
+                return;
             } else {
                 // Case 4: no text selection (cursor only) → change the clicked element's class directly
                 let el = getDesignSelection();
@@ -15267,79 +16054,15 @@ if (isset($_GET['action'])) {
         }
 
         async function openFromPath() {
-            const inp = document.getElementById('pathInput');
-            let p = (inp.value || '').trim();
-            p = p.replace(/^[“']+|[“']+$/g, '').trim();
-            if (!p) { dropStatus('Scrie calea catre fisier', '#ef4444'); return; }
-            dropStatus('Se deschide...', '#60a5fa');
+            const input = document.getElementById('pathInput');
+            const path = (input.value || '').trim().replace(/^["'“”]+|["'“”]+$/g, '').trim();
+            if (!path) { dropStatus('Scrie calea către fișier', '#ef4444'); return; }
+            dropStatus('Se deschide…', '#60a5fa');
             try {
-                const res = await fetch('?action=load&file=' + encodeURIComponent(p));
-                if (!res.ok) { dropStatus('Eroare HTTP ' + res.status, '#ef4444'); return; }
-                const txt = await res.text();
-                let data;
-                try { data = JSON.parse(txt); } catch (e) { dropStatus('Raspuns invalid (nu e JSON)', '#ef4444'); return; }
-                if (!data.ok) { dropStatus('Eroare: ' + (data.error || 'necunoscuta'), '#ef4444'); return; }
-
-                // Check if already open
-                var existing = findTabByPath(data.file);
-                if (existing) {
-                    switchToTab(existing.id);
-                    hideOverlay();
-                    dropStatus('');
-                    return;
-                }
-
-                saveCurrentTabState();
-
-                var cnt = data.content || '';
-                var label = getTabLabel(cnt, data.file);
-                var fullT = getTabFullTitle(cnt, data.file);
-                var tab = createTabState({
-                    filePath: data.file,
-                    fileName: shortName(data.file),
-                    tabLabel: label,
-                    fullTitle: fullT,
-                    editorContent: cnt,
-                    originalContent: cnt,
-                    viewMode: 'design',
-                    lastPreviewHadBody: /<body\b/i.test(cnt)
-                });
-                tabs.push(tab);
-                    setTimeout(() => checkArticleIdentity(tab), 0);
-                    scheduleRecentArticlesCheck();
-                activeTabId = tab.id;
-
-                currentFile = data.file;
-                addToRecentFiles(currentFile);
-                setViewMode('design');
-                _isRestoringTab = true;
-                isSyncFromDesign = true;
-                editor.setValue(data.content || '');
-                isSyncFromDesign = false;
-                _isRestoringTab = false;
-                editor.getDoc().clearHistory();
-                const aiFixedPath = cleanAiStyleInOpenedTab(tab, data.file);
-                lastPreviewHadBody = tab.lastPreviewHadBody;
-                clearTimeout(previewDebounceTimer);
-                previewDebounceTimer = null;
-                document.querySelectorAll('.file').forEach(f => f.classList.remove('active'));
-                updatePreview();
-                isDirty = false;
-                designUndoStack = [];
-                designRedoStack = [];
-                lastDesignSnapshot = null;
-                markTabDirtyAfterAiCleanup(tab, aiFixedPath);
-
-                setViewMode('design');
-                renderTabs();
-                hideOverlay();
+                await openFile(path, null, true);
                 dropStatus('');
-                refreshTabLinkedCategory(tab);
-                try {
-                    await reconcileLinkedCategoryTeaserWithArticle(tab, tab.editorContent, { context: 'open', silent: true });
-                } catch (eSync) { console.error(eSync); }
-            } catch (e) {
-                dropStatus('Eroare: ' + e.message, '#ef4444');
+            } catch (error) {
+                dropStatus('Eroare: ' + error.message, '#ef4444');
             }
         }
 
@@ -15443,7 +16166,7 @@ if (isset($_GET['action'])) {
                     lastPreviewHadBody: /<body\b/i.test(content)
                 });
                 tabs.push(tab);
-                    setTimeout(() => checkArticleIdentity(tab), 0);
+                    setTimeout(() => repairOpenedArticleIdentity(tab), 0);
                     scheduleRecentArticlesCheck();
                 activeTabId = tab.id;
                 var newTabId = tab.id;
@@ -15490,24 +16213,23 @@ if (isset($_GET['action'])) {
                                 switchToTab(existingTab.id);
                                 return;
                             }
-                            currentFile = resolvedPath;
-                            // Update the tab object
-                            for (var ti = 0; ti < tabs.length; ti++) {
-                                if (tabs[ti].id === newTabId) {
-                                    tabs[ti].filePath = resolvedPath;
-                                    const resolvedTab = tabs[ti];
-                                    setTimeout(() => checkArticleIdentity(resolvedTab), 0);
-                                    tabs[ti].tabLabel = getTabLabel(editor.getValue(), resolvedPath);
-                                    tabs[ti].editorContent = editor.getValue();
-                                    refreshTabLinkedCategory(tabs[ti]);
-                                    break;
-                                }
-                            }
-                            isDirty = false;
+                            const resolvedTab = tabs.find(tab => tab.id === newTabId);
+                            if (!resolvedTab || resolvedTab.filePath || resolvedTab.saving) return;
+                            const isActive = activeTabId === newTabId;
+                            if (isActive) saveCurrentTabState();
+                            resolvedTab.filePath = resolvedPath;
+                            resolvedTab.fileName = shortName(resolvedPath);
+                            resolvedTab.tabLabel = getTabLabel(resolvedTab.editorContent, resolvedPath);
+                            resolvedTab.fullTitle = getTabFullTitle(resolvedTab.editorContent, resolvedPath);
+                            refreshTabLinkedCategory(resolvedTab);
+                            setTimeout(() => repairOpenedArticleIdentity(resolvedTab), 0);
                             addToRecentFiles(resolvedPath);
                             renderTabs();
+                            if (isActive) {
+                                currentFile = resolvedPath;
+                                updatePreview();
+                            }
                             toast('Fisier gasit: ' + resolvedPath);
-                            updatePreview();
                         }
 
                         if (data.ok && data.results && data.results.length === 1) {
@@ -15567,16 +16289,20 @@ if (isset($_GET['action'])) {
             }
         });
 
-        window.addEventListener('load', () => {
+        document.addEventListener('DOMContentLoaded', () => {
             initEditor();
             refreshList('');
             renderRecentFiles();
             renderSidebarRecent();
             // Restore unsaved tabs from backup (e.g. after power loss)
-            document.addEventListener('close', event => {
-                if (event.target.id !== 'homepageIndexNotice') flushHomepageIndexNotices();
-            }, true);
-            Promise.allSettled([restoreBackupTabs(), runHtmlInvisibleCharacterCheck()]).then(() => {
+            const restoredTabs = restoreBackupTabs().finally(() => {
+                automaticNoticesReady = true;
+                scheduleRecentArticlesCheck();
+                flushAutomaticNotices();
+            });
+            const invisibleCharacterCheck = new Promise(resolve => setTimeout(resolve, 2250))
+                .then(runHtmlInvisibleCharacterCheck);
+            Promise.allSettled([restoredTabs, invisibleCharacterCheck]).then(() => {
                 homepageIndexStartup = 'pending';
                 flushHomepageIndexNotices();
             });
@@ -15782,16 +16508,15 @@ if (isset($_GET['action'])) {
             document.getElementById('propFont').addEventListener('change', () => applyFontProperty('fontFamily', document.getElementById('propFont').value));
             document.getElementById('propClass').addEventListener('change', () => applyClassProperty(document.getElementById('propClass').value, { fromDropdown: true }));
             document.getElementById('propSize').addEventListener('change', () => applyFontProperty('fontSize', document.getElementById('propSize').value));
+            document.addEventListener('mousedown', keepDesignSelectionOnButtonPress, true);
             const quickItalicTop = document.getElementById('btnQuickItalic');
             if (quickItalicTop) {
-                quickItalicTop.addEventListener('mousedown', e => e.preventDefault());
                 quickItalicTop.addEventListener('click', () => {
                     toggleInlineFormat('italic');
                 });
             }
             const quickUnderlineTop = document.getElementById('btnQuickUnderline');
             if (quickUnderlineTop) {
-                quickUnderlineTop.addEventListener('mousedown', e => e.preventDefault());
                 quickUnderlineTop.addEventListener('click', () => {
                     toggleInlineFormat('underline');
                 });
@@ -15799,13 +16524,11 @@ if (isset($_GET['action'])) {
             // N: paragraful cu cursorul devine <p class="text_obisnuit"> (fără alte taguri)
             const normalClassBtn = document.getElementById('btnClassNormal');
             if (normalClassBtn) {
-                normalClassBtn.addEventListener('mousedown', e => e.preventDefault());
                 normalClassBtn.addEventListener('click', applyNormalParagraphStyle);
             }
             // Shortcut în topbar: B lângă Redo → comută paragraful text_obisnuit2 / text_obisnuit
             const quickClassBtn = document.getElementById('btnClassObisnuit2');
             if (quickClassBtn) {
-                quickClassBtn.addEventListener('mousedown', e => e.preventDefault());
                 quickClassBtn.addEventListener('click', () => {
                     if (toggleBoldParagraphStyle()) return;
                     const targetClass = quickClassBtn.dataset.className || 'text_obisnuit2';
@@ -15854,13 +16577,16 @@ if (isset($_GET['action'])) {
                     // reapare peste 5 minute daca tot n-a fost reincarcat
                     setTimeout(function () { bannerShown = false; checkVersion(); }, 5 * 60 * 1000);
                 };
+                return bar;
             }
             function checkVersion() {
                 if (bannerShown) return;
                 fetch('?action=version', { cache: 'no-store' })
                     .then(function (r) { return r.json(); })
                     .then(function (d) {
-                        if (d && d.ok && String(d.v) !== String(loadedVersion)) showUpdateBanner();
+                        if (d && d.ok && String(d.v) !== String(loadedVersion) && !bannerShown) {
+                            queueAutomaticNotice('editor-update', showUpdateBanner);
+                        }
                     })
                     .catch(function () { });
             }
