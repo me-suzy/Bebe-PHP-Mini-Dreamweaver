@@ -6030,6 +6030,34 @@ if (isset($_GET['action'])) {
             return blocks;
         }
 
+        function stripPastedQuotes(text) {
+            // Keep single quote characters used as apostrophes inside words.
+            return text.replace(/((?<=[\p{L}\p{M}])['’＇](?=[\p{L}\p{M}]))|[\p{Quotation_Mark}\u275B-\u275E\u276E\u276F]/gu, '$1');
+        }
+
+        function stripPastedHtmlTextQuotes(html) {
+            let entityDecoder;
+            function cleanText(text) {
+                const decoded = text.replace(/&(?:#(?:x[\da-f]+|\d+)|[a-z][a-z0-9]*);/gi, entity => {
+                    entityDecoder ??= document.createElement('textarea');
+                    entityDecoder.innerHTML = entity;
+                    const value = entityDecoder.value;
+                    return /[\p{Quotation_Mark}\u275B-\u275E\u276E\u276F]/u.test(value) ? value : entity;
+                });
+                return stripPastedQuotes(decoded);
+            }
+
+            // Preserve attribute delimiters, comments and embedded PHP, JavaScript and CSS.
+            const markup = /<!--[\s\S]*?(?:-->|$)|<\?[\s\S]*?(?:\?>|$)|<(script|style)\b(?:[^<>"']|"[^"]*"|'[^']*')*>[\s\S]*?(?:<\/\1\s*>|$)|<(?:\/?[a-z]|![a-z])(?:[^<>"']|"[^"]*"|'[^']*')*>/gi;
+            let previous = 0;
+            let result = '';
+            for (const tag of html.matchAll(markup)) {
+                result += cleanText(html.slice(previous, tag.index)) + tag[0];
+                previous = tag.index + tag[0].length;
+            }
+            return result + cleanText(html.slice(previous));
+        }
+
         // Wrap raw text in <p class="text_obisnuit">…</p> for SASA insert.
         // Each non-empty line becomes its own paragraph.
         function wrapTextForSasa(rawText) {
@@ -9955,7 +9983,7 @@ if (isset($_GET['action'])) {
                         tmp.innerHTML = t;
                         t = tmp.textContent || tmp.innerText || '';
                     }
-                    return t.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+                    return stripPastedQuotes(t).replace(/\r\n?/g, '\n');
                 }
                 function escapeHtmlText(s) {
                     return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
@@ -10109,6 +10137,17 @@ if (isset($_GET['action'])) {
             // cancel CodeMirror's default change, manually replace the SASA range,
             // and position the cursor between markers — all in one atomic operation.
             editor.on('beforeChange', (cm, change) => {
+                if (change.origin === 'paste' && isCurrentFileHtml()) {
+                    const pasted = change.text.join('\n');
+                    const cleaned = stripPastedHtmlTextQuotes(pasted);
+                    if (cleaned !== pasted) {
+                        if (!cleaned.trim()) {
+                            change.cancel();
+                            return;
+                        }
+                        change.update(change.from, change.to, cleaned.split('\n'));
+                    }
+                }
                 if (!sasaSelectionActive && mergePasteIntoTextObisnuitParagraph(cm, change)) {
                     return;
                 }
@@ -12435,6 +12474,9 @@ if (isset($_GET['action'])) {
                 let text = clipboard ? clipboard.getData('text/plain') : '';
                 if (!text && clipboard) text = htmlClipboardToPlainText(clipboard.getData('text/html'));
                 if (!text) return;
+                const withoutQuotes = stripPastedQuotes(text);
+                if (withoutQuotes !== text && !withoutQuotes.trim()) return;
+                text = withoutQuotes;
                 // Collapse multiple consecutive spaces into one
                 text = text.replace(/ {2,}/g, ' ');
                 designSaveSnapshot();
@@ -12730,8 +12772,10 @@ if (isset($_GET['action'])) {
                             (navigator.clipboard && navigator.clipboard.readText
                                 ? navigator.clipboard.readText()
                                 : Promise.resolve('')
-                            ).then(clipText => doSasaEdit(clipText || ''))
-                                .catch(() => deactivateSasa());
+                            ).then(clipText => {
+                                const cleaned = stripPastedQuotes(clipText || '');
+                                if (cleaned.trim()) doSasaEdit(cleaned);
+                            }).catch(() => deactivateSasa());
                         } else {
                             doSasaEdit(isPrintable ? e.key : '');
                         }
