@@ -4182,6 +4182,16 @@ if (isset($_GET['action'])) {
 </head>
 
 <body>
+    <aside id="paragraphSpacingNotice" hidden
+        style="position:fixed;right:16px;bottom:16px;z-index:99991;width:min(380px,calc(100vw - 32px));background:#1f2937;color:#e5e7eb;border:1px solid #475569;border-radius:8px;padding:12px 14px;box-shadow:0 6px 24px #0006">
+        <button type="button" class="btn btn-ghost" style="float:right;padding:0 6px" aria-label="Închide mesajul"
+            onclick="this.parentElement.hidden=true">×</button>
+        <div role="status">
+            <strong></strong>
+            <ul style="max-height:30vh;overflow:auto;margin:8px 0;padding-left:22px"></ul>
+            <span>Salvează documentul pentru a păstra corecturile.</span>
+        </div>
+    </aside>
     <div id="roEnCheckLoader" role="status" aria-atomic="true" hidden>
         <span class="ro-en-check-spinner" aria-hidden="true"></span>
         <span id="roEnCheckLoaderMessage"></span>
@@ -4890,6 +4900,14 @@ if (isset($_GET['action'])) {
             return normalizeHtmlForCompare(h).replace(/>\s+</g, '><');
         }
 
+        function tabContentHasChanged(tab, content) {
+            if (tab.hasParagraphSpacingEdits) {
+                const exact = html => normalizeHtmlForCompare(html.replace(/\r\n?/g, '\n'));
+                return exact(content) !== exact(tab.originalContent);
+            }
+            return normalizeHtmlForSyncCompare(content) !== normalizeHtmlForSyncCompare(tab.originalContent);
+        }
+
         function getTabFullTitle(content, fileName) {
             var m = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(content);
             if (m && m[1].trim()) return m[1].trim().replace(/\s+/g, ' ');
@@ -5033,7 +5051,7 @@ if (isset($_GET['action'])) {
             var hasHistoryEdits = !!(hsz && (hsz.undo > 0 || hsz.redo > 0));
             var nowDirty = false;
             if (isDirty || hasHistoryEdits) {
-                nowDirty = (normalizeHtmlForSyncCompare(tab.editorContent) !== normalizeHtmlForSyncCompare(tab.originalContent));
+                nowDirty = tabContentHasChanged(tab, tab.editorContent);
             }
             tab.isDirty = nowDirty;
             isDirty = nowDirty;
@@ -5084,6 +5102,8 @@ if (isset($_GET['action'])) {
                 const aiFixedTab = cleanAiStyleInOpenedTab(tab, tab.filePath || tab.fileName);
                 if (aiFixedTab) markTabDirtyAfterAiCleanup(tab, aiFixedTab);
             }
+
+            cleanParagraphSpacingOnOpen(tab, tab.filePath || tab.fileName);
 
             // Restore view mode
             setViewMode(tab.viewMode);
@@ -5324,6 +5344,7 @@ if (isset($_GET['action'])) {
                 fullTitle: tab.fullTitle,
                 editorContent: tab.editorContent,
                 originalContent: tab.originalContent,
+                hasParagraphSpacingEdits: tab.hasParagraphSpacingEdits,
                 cursorPos: tab.cursorPos,
                 scrollInfo: tab.scrollInfo,
                 viewMode: tab.viewMode
@@ -5408,7 +5429,9 @@ if (isset($_GET['action'])) {
                     }
                     var diskContent = diskContents[i];
                     var baselineContent = (diskContent !== null) ? diskContent : (b.originalContent || '');
-                    var isActuallyDirty = (normalizeHtmlForSyncCompare(b.editorContent || '') !== normalizeHtmlForSyncCompare(baselineContent));
+                    var isActuallyDirty = tabContentHasChanged({
+                        originalContent: baselineContent, hasParagraphSpacingEdits: b.hasParagraphSpacingEdits
+                    }, b.editorContent || '');
                     if (!isActuallyDirty) {
                         consumedIndexes.push(i);
                         continue;
@@ -5426,6 +5449,7 @@ if (isset($_GET['action'])) {
                     });
                     // Only restore backups that still differ from the real file on disk.
                     tab.isDirty = true;
+                    tab.hasParagraphSpacingEdits = !!b.hasParagraphSpacingEdits;
                     tabs.push(tab);
                     setTimeout(() => repairOpenedArticleIdentity(tab), 0);
                     scheduleRecentArticlesCheck();
@@ -8259,7 +8283,7 @@ if (isset($_GET['action'])) {
 
         function dateRepairUnsavedPaths() {
             return tabs.filter(tab => tab.saving || tab.isDirty || (tab.id === activeTabId && editor
-                && normalizeHtmlForSyncCompare(editor.getValue()) !== normalizeHtmlForSyncCompare(tab.originalContent)))
+                && tabContentHasChanged(tab, editor.getValue())))
                 .map(tab => tab.filePath).filter(Boolean);
         }
 
@@ -10230,7 +10254,7 @@ if (isset($_GET['action'])) {
                     var _t = null;
                     for (var _i = 0; _i < tabs.length; _i++) { if (tabs[_i].id === activeTabId) { _t = tabs[_i]; break; } }
                     if (_t) {
-                        var nowDirty = (normalizeHtmlForSyncCompare(editor.getValue()) !== normalizeHtmlForSyncCompare(_t.originalContent));
+                        var nowDirty = (tabContentHasChanged(_t, editor.getValue()));
                         if (nowDirty !== _t.isDirty) {
                             _t.isDirty = nowDirty;
                             isDirty = nowDirty;
@@ -10921,12 +10945,13 @@ if (isset($_GET['action'])) {
                 previewDebounceTimer = null;
                 document.querySelectorAll('.file').forEach(f => f.classList.remove('active'));
                 if (el) el.classList.add('active');
-                updatePreview();
                 isDirty = false;
                 designUndoStack = [];
                 designRedoStack = [];
                 lastDesignSnapshot = null;
                 markTabDirtyAfterAiCleanup(tab, aiFixedOpen);
+                cleanParagraphSpacingOnOpen(tab, data.file);
+                updatePreview();
 
                 setViewMode('design');
                 renderTabs();
@@ -11028,6 +11053,7 @@ if (isset($_GET['action'])) {
                     const latest = current ? editor.getValue() : tab.editorContent;
                     const changedDuringSave = latest !== rawContent && latest !== contentToSave;
                     tab.originalContent = contentToSave;
+                    tab.hasParagraphSpacingEdits = false;
                     tab.originalContentNorm = normalizeHtmlForCompare(contentToSave);
                     tab.editorContent = changedDuringSave ? latest : contentToSave;
                     tab.filePath = savePath;
@@ -11579,7 +11605,7 @@ if (isset($_GET['action'])) {
             return edits;
         }
 
-        function applyEditsToEditor(edits) {
+        function applyEditsToEditor(edits, origin = '+aiStyleCleanup') {
             if (!edits.length) return;
             const prevSync = isSyncFromDesign, prevRestore = _isRestoringTab;
             isSyncFromDesign = true;
@@ -11587,13 +11613,114 @@ if (isset($_GET['action'])) {
             try {
                 editor.operation(() => {
                     for (let i = edits.length - 1; i >= 0; i--) {
-                        editor.replaceRange(edits[i].text, editor.posFromIndex(edits[i].from), editor.posFromIndex(edits[i].to), '+aiStyleCleanup');
+                        editor.replaceRange(edits[i].text, editor.posFromIndex(edits[i].from), editor.posFromIndex(edits[i].to), origin);
                     }
                 });
             } finally {
                 isSyncFromDesign = prevSync;
                 _isRestoringTab = prevRestore;
             }
+        }
+
+        function findParagraphSpacingEdits(html) {
+            const markup = /<!--[\s\S]*?(?:-->|$)|<\?[\s\S]*?(?:\?>|$)|<(script|style|textarea|pre|code|template)(?=[\s>])(?:[^<>"']|"[^"]*"|'[^']*')*>[\s\S]*?(?:<\/\1\s*>|$)|<\/?[a-z][\w:-]*(?=[\s/>])(?:[^<>"']|"[^"]*"|'[^']*')*>/gi;
+            const inline = /^(?:a|abbr|b|bdi|bdo|cite|del|dfn|em|font|i|ins|kbd|mark|q|s|samp|small|span|strike|strong|sub|sup|time|tt|u|var)$/i;
+            const block = /^(?:address|article|aside|blockquote|body|details|div|dl|dd|dt|fieldset|figcaption|figure|footer|form|h[1-6]|header|hgroup|hr|html|li|main|menu|nav|ol|p|pre|search|section|table|td|th|ul)$/i;
+            const edits = [];
+            const paragraphs = [];
+            let number = 0;
+            let position = 0;
+            let paragraph = null;
+            let previousSpace = null;
+            let atIndent = false;
+
+            function scanText(end) {
+                const text = html.slice(position, end);
+                let scanned = 0;
+                for (const match of text.matchAll(/([ \t\u00a0]|&nbsp;|&#0*160;|&#x0*a0;)+|\r\n?|\n/gi)) {
+                    if (match.index > scanned) {
+                        previousSpace = null;
+                        atIndent = false;
+                    }
+                    scanned = match.index + match[0].length;
+                    if (!match[1]) {
+                        previousSpace = null;
+                        atIndent = true;
+                        continue;
+                    }
+                    if (atIndent) continue;
+                    const from = position + match.index;
+                    const to = position + scanned;
+                    const last = to - match[1].length;
+                    // Keep the last space where it was, even if an inline tag separates it.
+                    if (previousSpace) paragraph.edits.push(previousSpace);
+                    if (last > from) paragraph.edits.push({ from, to: last, text: '' });
+                    previousSpace = { from: last, to, text: '' };
+                }
+                if (scanned < text.length) {
+                    previousSpace = null;
+                    atIndent = false;
+                }
+            }
+
+            function finishParagraph() {
+                if (paragraph?.edits.length) {
+                    for (const edit of paragraph.edits) edits.push(edit);
+                    paragraphs.push({ number: paragraph.number, from: paragraph.from });
+                }
+                paragraph = null;
+            }
+
+            for (const token of html.matchAll(markup)) {
+                if (paragraph) scanText(token.index);
+                position = token.index + token[0].length;
+                const tag = /^<(\/?)([a-z][\w:-]*)/i.exec(token[0]);
+                const name = tag?.[2].toLowerCase();
+                if (name && block.test(name)) finishParagraph();
+                if (name === 'p' && !tag[1]) {
+                    number++;
+                    const attributes = token[0].slice(tag[0].length, -1);
+                    for (const attr of attributes.matchAll(/([^\s"'<>/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g)) {
+                        if (attr[1].toLowerCase() !== 'class') continue;
+                        const classes = (attr[2] ?? attr[3] ?? attr[4] ?? '').split(/\s+/);
+                        if (classes.includes('text_obisnuit') || classes.includes('text_obisnuit2')) {
+                            paragraph = { number, from: token.index, edits: [] };
+                        }
+                        break;
+                    }
+                }
+                if (!name || !inline.test(name)) previousSpace = null;
+                atIndent = false;
+            }
+            if (paragraph) {
+                scanText(html.length);
+                finishParagraph();
+            }
+            return { edits, paragraphs };
+        }
+
+        function cleanParagraphSpacingOnOpen(tab, path) {
+            if (tab.paragraphSpacingChecked || (!/\.html?$/i.test(path || '') && !isTemplatePath(path))) return;
+            tab.paragraphSpacingChecked = true;
+            const { edits, paragraphs } = findParagraphSpacingEdits(editor.getValue());
+            if (!edits.length) return;
+            const labels = paragraphs.map(p => 'Paragraful ' + p.number + ' · linia ' + (editor.posFromIndex(p.from).line + 1));
+            applyEditsToEditor(edits, '+paragraphSpacing');
+            tab.editorContent = editor.getValue();
+            tab.hasParagraphSpacingEdits = true;
+            tab.isDirty = isDirty = true;
+            backupDirtyTabs();
+
+            const notice = document.getElementById('paragraphSpacingNotice');
+            notice.querySelector('strong').textContent = 'Spații corectate în ' + shortName(path);
+            const list = notice.querySelector('ul');
+            list.replaceChildren();
+            for (const label of labels) {
+                const item = document.createElement('li');
+                item.textContent = label;
+                list.appendChild(item);
+            }
+            notice.hidden = false;
         }
 
         function cleanAiStyleInOpenedTab(tab, path) {
@@ -12070,7 +12197,7 @@ if (isset($_GET['action'])) {
                 var _t = null;
                 for (var _i = 0; _i < tabs.length; _i++) { if (tabs[_i].id === activeTabId) { _t = tabs[_i]; break; } }
                 if (_t) {
-                    var nowDirty = (normalizeHtmlForSyncCompare(editor.getValue()) !== normalizeHtmlForSyncCompare(_t.originalContent));
+                    var nowDirty = (tabContentHasChanged(_t, editor.getValue()));
                     _t.isDirty = nowDirty;
                     isDirty = nowDirty;
                     var _el = document.querySelector('.editor-tab[data-tab-id="' + activeTabId + '"]');
@@ -13061,7 +13188,7 @@ if (isset($_GET['action'])) {
                 var _t = null;
                 for (var _i = 0; _i < tabs.length; _i++) { if (tabs[_i].id === activeTabId) { _t = tabs[_i]; break; } }
                 if (_t) {
-                    var nowDirty = (normalizeHtmlForSyncCompare(editor.getValue()) !== normalizeHtmlForSyncCompare(_t.originalContent));
+                    var nowDirty = (tabContentHasChanged(_t, editor.getValue()));
                     // Also check against initial browser-serialized body
                     if (nowDirty && designCleanBodyHtml !== null && designCleanCode !== null) {
                         const currentBody = getDesignBodyHtml();
@@ -13071,7 +13198,7 @@ if (isset($_GET['action'])) {
                             editor.setValue(designCleanCode);
                             _isRestoringTab = false;
                             isSyncFromDesign = false;
-                            nowDirty = (normalizeHtmlForSyncCompare(editor.getValue()) !== normalizeHtmlForSyncCompare(_t.originalContent));
+                            nowDirty = (tabContentHasChanged(_t, editor.getValue()));
                         }
                     }
                     _t.isDirty = nowDirty;
@@ -13141,7 +13268,7 @@ if (isset($_GET['action'])) {
                 if (tabs[_i].id === activeTabId) { _t = tabs[_i]; break; }
             }
             if (!_t) return;
-            var nowDirty = (normalizeHtmlForSyncCompare(editor.getValue()) !== normalizeHtmlForSyncCompare(_t.originalContent));
+            var nowDirty = (tabContentHasChanged(_t, editor.getValue()));
             _t.editorContent = editor.getValue();
             _t.isDirty = nowDirty;
             _t.undoHistory = editor.getDoc().getHistory();
@@ -13839,7 +13966,7 @@ if (isset($_GET['action'])) {
             const sitePath = 'e:/Carte/BB/17 - Site Leadership/Principal/' + categoryPath;
             const openTab = tabs.find(tab => normPathLoose(tab.filePath) === normPathLoose(sitePath));
             const activeHasUnsavedChanges = openTab && openTab.id === activeTabId && editor
-                && normalizeHtmlForSyncCompare(editor.getValue()) !== normalizeHtmlForSyncCompare(openTab.originalContent);
+                && tabContentHasChanged(openTab, editor.getValue());
             if (openTab && (openTab.isDirty || activeHasUnsavedChanges)) {
                 showEmailConsole('Stergere amanata', 'Fisierul categoriei ' + categoryPath + ' are modificari nesalvate. Salveaza-l, apoi apasa din nou Sterge.', '#f87171');
                 return;
@@ -14105,7 +14232,7 @@ if (isset($_GET['action'])) {
                 ? 'Aplic modificările RO–EN…' : 'Verific corespondențele RO–EN…') : null;
             categoryPairSyncPromise = (async () => {
                 const stampAtStart = await getSiteStamp();
-                const exclude = tabs.filter(t => t.isDirty || (t.id === activeTabId && editor && normalizeHtmlForSyncCompare(editor.getValue()) !== normalizeHtmlForSyncCompare(t.originalContent))).map(t => t.filePath).filter(Boolean);
+                const exclude = tabs.filter(t => t.isDirty || (t.id === activeTabId && editor && tabContentHasChanged(t, editor.getValue()))).map(t => t.filePath).filter(Boolean);
                 let result, tries = 0;
                 do {
                     // la aplicare, serverul așteaptă singur lacătul (până la 3 min); verificările simple renunță
@@ -14155,7 +14282,7 @@ if (isset($_GET['action'])) {
                 for (const change of result.changes || []) {
                     const tab = findTabByPath(change.file);
                     if (!tab || tab.isDirty) continue;
-                    if (tab.id === activeTabId && editor && normalizeHtmlForSyncCompare(editor.getValue()) !== normalizeHtmlForSyncCompare(tab.originalContent)) continue;
+                    if (tab.id === activeTabId && editor && tabContentHasChanged(tab, editor.getValue())) continue;
                     const fresh = await (await fetch('?action=load&file=' + encodeURIComponent(change.file), { cache: 'no-store' })).json();
                     if (fresh.ok && !tab.isDirty) {
                         tab.editorContent = tab.originalContent = fresh.content;
@@ -16227,13 +16354,14 @@ if (isset($_GET['action'])) {
                 lastPreviewHadBody = tab.lastPreviewHadBody;
                 clearTimeout(previewDebounceTimer);
                 previewDebounceTimer = null;
-                updatePreview();
                 document.querySelectorAll('.file').forEach(f => f.classList.remove('active'));
                 isDirty = false;
                 designUndoStack = [];
                 designRedoStack = [];
                 lastDesignSnapshot = null;
                 markTabDirtyAfterAiCleanup(tab, aiFixedDrop);
+                cleanParagraphSpacingOnOpen(tab, file.name);
+                updatePreview();
 
                 setViewMode('design');
                 renderTabs();
