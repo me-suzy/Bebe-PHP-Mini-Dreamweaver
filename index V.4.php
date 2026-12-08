@@ -408,6 +408,53 @@ function site_public_page_url($lang, $filename)
     return 'https://neculaifantanaru.com' . $prefix . (strcasecmp($filename, 'index.html') === 0 ? '' : $filename);
 }
 
+// Actualizează referințele către coperta articolului, păstrând atributele tagurilor.
+function repair_article_cover_metadata($html, $fileName, $sourceName, $directory, &$changed)
+{
+    $changed = 0;
+    if (strcasecmp($fileName, 'index.html') === 0 || !preg_match('/<!--\s*ARTICOL START\s*-->/i', $html)) return $html;
+    $newSlug = pathinfo($fileName, PATHINFO_FILENAME);
+    $oldSlug = preg_match('/\.html?$/i', $sourceName) ? pathinfo($sourceName, PATHINFO_FILENAME) : '';
+
+    return preg_replace_callback('~(<head\b[^>]*>)(.*?)(</head\s*>)~is', function ($head) use ($newSlug, $oldSlug, $directory, &$changed) {
+        $body = preg_replace_callback(
+            '~<!--.*?-->|<(script|style)\b[^>]*>.*?</\1\s*>|<(link|meta)\b(?:[^"\'<>]|"[^"]*"|\'[^\']*\')*>~is',
+            function ($tag) use ($newSlug, $oldSlug, $directory, &$changed) {
+                if (empty($tag[2])) return $tag[0];
+
+                preg_match_all('~\s+([^\s=/>]+)(?:\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s>]+)))?~',
+                    substr($tag[0], strlen($tag[2]) + 1, -1), $matches, PREG_SET_ORDER | PREG_OFFSET_CAPTURE | PREG_UNMATCHED_AS_NULL);
+                $attrs = [];
+                foreach ($matches as $attr) {
+                    $attrs[strtolower($attr[1][0])] = $attr[2][0] !== null ? $attr[2] : ($attr[3][0] !== null ? $attr[3] : $attr[4]);
+                }
+                if (strcasecmp($tag[2], 'link') === 0) {
+                    if (!in_array('image_src', preg_split('/\s+/', strtolower($attrs['rel'][0] ?? '')), true)) return $tag[0];
+                    $value = $attrs['href'] ?? null;
+                } else {
+                    if (strtolower($attrs['itemprop'][0] ?? '') !== 'image' && strtolower($attrs['property'][0] ?? '') !== 'og:image') return $tag[0];
+                    $value = $attrs['content'] ?? null;
+                }
+                if (!isset($value[0]) || !preg_match(
+                    '~^((?:(?:https?:)?//(?:www\.)?neculaifantanaru\.com)?/images/)([a-z0-9._-]+)(_image\.jpg(?:[?#].*)?)$~iD',
+                    $value[0], $url
+                ) || $url[2] === $newSlug) return $tag[0];
+
+                if (strcasecmp($oldSlug, $newSlug) === 0) {
+                    // Canonicalul poate fi deja reparat. Coperta veche indică atunci un alt articol local.
+                    if (strcasecmp($url[2], $newSlug) !== 0
+                        && !is_file($directory . '/' . $url[2] . '.html') && !is_file($directory . '/' . $url[2] . '.htm')) return $tag[0];
+                } elseif ($oldSlug === '' || strcasecmp($url[2], $oldSlug) !== 0) {
+                    return $tag[0];
+                }
+
+                $changed++;
+                return substr_replace($tag[0], $url[1] . $newSlug . $url[3], strlen($tag[2]) + 1 + $value[1], strlen($value[0]));
+            }, $head[2]);
+        return $head[1] . $body . $head[3];
+    }, $html, 1);
+}
+
 function date_duble_local_filename($href, $lang)
 {
     $parts = parse_url(trim(html_entity_decode($href, ENT_QUOTES, 'UTF-8')));
@@ -1970,7 +2017,7 @@ if (isset($_GET['action'])) {
         exit;
     }
 
-    // Repara canonicalul si steagul unei limbi intr-un articol din Principal/ro sau /en.
+    // Repară canonicalul și steagul, inclusiv coperta la detectarea unui articol copiat.
     if ($action === 'repairArticleIdentity' && $_SERVER['REQUEST_METHOD'] === 'POST') {
         $relative = trim((string) ($_POST['file'] ?? ''));
         $flagLang = strtolower(trim((string) ($_POST['flagLang'] ?? '')));
@@ -1995,6 +2042,7 @@ if (isset($_GET['action'])) {
             exit;
         }
         $updated = $raw;
+        $sourceName = '';
         $sourceCanonical = preg_match('/<link\b(?=[^>]*\brel\s*=\s*["\'][^"\']*\bcanonical\b[^"\']*["\'])[^>]*>/i', $updated, $sourceTag)
             ? preg_match('/\bhref\s*=\s*["\']([^"\']+)["\']/i', $sourceTag[0], $sourceHref) : 0;
         if ($sourceCanonical && !empty($sourceHref[1])) {
@@ -2007,42 +2055,63 @@ if (isset($_GET['action'])) {
             }
         }
         $updated = preg_replace('/\.html(?:\.html)+/i', '.html', $updated);
+        $linksBeforeRepair = $updated;
         $canonicalUrl = site_public_page_url($lang, $fileName);
-        $canonicalCount = 0;
-        $canonicalHrefCount = 0;
-        $updated = preg_replace_callback('/<link\b(?=[^>]*\brel\s*=\s*["\'][^"\']*\bcanonical\b[^"\']*["\'])[^>]*>/i',
-            function ($m) use ($canonicalUrl, &$canonicalCount, &$canonicalHrefCount) {
-                $canonicalCount++;
-                return preg_replace_callback('/(\bhref\s*=\s*)(["\'])(.*?)\2/i',
-                    function ($h) use ($canonicalUrl, &$canonicalHrefCount) {
-                        $canonicalHrefCount++;
-                        return $h[1] . $h[2] . $canonicalUrl . $h[2];
-                    }, $m[0], 1);
-            }, $updated);
-        if ($updated === null || $canonicalCount < 1 || $canonicalHrefCount < 1) {
+        $flagUrl = site_public_page_url($flagLang, $flagTarget);
+        $replaceHref = function ($tag, $url, &$links) {
+            return preg_replace_callback('/(\bhref\s*=\s*)(["\'])(.*?)\2/i',
+                function ($h) use ($url, &$links) {
+                    $links++;
+                    return $h[1] . $h[2] . $url . $h[2];
+                }, $tag, 1);
+        };
+        $repairCanonical = function ($html, &$links) use ($replaceHref, $canonicalUrl) {
+            return preg_replace_callback('/<link\b(?=[^>]*\brel\s*=\s*["\'][^"\']*\bcanonical\b[^"\']*["\'])[^>]*>/i',
+                function ($tag) use ($replaceHref, $canonicalUrl, &$links) {
+                    return $replaceHref($tag[0], $canonicalUrl, $links);
+                }, $html);
+        };
+        $repairFlags = function ($html, &$links) use ($replaceHref, $flagLang, $flagUrl) {
+            return preg_replace_callback('/(<!--\s*FLAGS_1\s*-->)([\s\S]*?)(<!--\s*FLAGS\s*-->)/i',
+                function ($section) use ($replaceHref, $flagLang, $flagUrl, &$links) {
+                    $body = preg_replace_callback('/<a\b[^>]*>[\s\S]*?<\/a\s*>/i',
+                        function ($a) use ($replaceHref, $flagLang, $flagUrl, &$links) {
+                            if (!preg_match('/<img\b[^>]*\bsrc\s*=\s*["\'][^"\']*flag_lang_' . preg_quote($flagLang, '/') . '\.[^"\']*["\'][^>]*>/i', $a[0])) return $a[0];
+                            return $replaceHref($a[0], $flagUrl, $links);
+                        }, $section[2]);
+                    return $section[1] . $body . $section[3];
+                }, $html);
+        };
+        $canonicalLinks = 0;
+        $withCanonical = $repairCanonical($updated, $canonicalLinks);
+        if ($withCanonical === null || $canonicalLinks < 1) {
             echo json_encode(['ok' => false, 'error' => 'Nu am gasit un canonical cu href care sa poata fi reparat.'], JSON_UNESCAPED_UNICODE);
             exit;
         }
-        $flagSections = 0;
         $flagLinks = 0;
-        $updated = preg_replace_callback('/(<!--\s*FLAGS_1\s*-->)([\s\S]*?)(<!--\s*FLAGS\s*-->)/i',
-            function ($section) use ($flagLang, $flagTarget, &$flagSections, &$flagLinks) {
-                $flagSections++;
-                $body = preg_replace_callback('/<a\b[^>]*>[\s\S]*?<\/a\s*>/i',
-                    function ($a) use ($flagLang, $flagTarget, &$flagLinks) {
-                        if (!preg_match('/<img\b[^>]*\bsrc\s*=\s*["\'][^"\']*flag_lang_' . preg_quote($flagLang, '/') . '\.[^"\']*["\'][^>]*>/i', $a[0])) return $a[0];
-                        $targetUrl = site_public_page_url($flagLang, $flagTarget);
-                        return preg_replace_callback('/(\bhref\s*=\s*)(["\'])(.*?)\2/i',
-                            function ($h) use ($targetUrl, &$flagLinks) {
-                                $flagLinks++;
-                                return $h[1] . $h[2] . $targetUrl . $h[2];
-                            }, $a[0], 1);
-                    }, $section[2]);
-                return $section[1] . $body . $section[3];
-            }, $updated);
-        if ($updated === null || $flagSections < 1 || $flagLinks < 1) {
+        $updated = $repairFlags($withCanonical, $flagLinks);
+        if ($updated === null || $flagLinks < 1) {
             echo json_encode(['ok' => false, 'error' => 'Nu am gasit steagul ' . strtoupper($flagLang) . ' in sectiunea FLAGS.'], JSON_UNESCAPED_UNICODE);
             exit;
+        }
+        // Înlocuirea slugului poate corecta deja linkurile înaintea celor două operații explicite.
+        if ($linksBeforeRepair !== $raw) {
+            $ignored = 0;
+            $canonicalChanged = $repairCanonical($raw, $ignored) !== $raw;
+            $flagsChanged = $repairFlags($raw, $ignored) !== $raw;
+        } else {
+            $canonicalChanged = $withCanonical !== $raw;
+            $flagsChanged = $updated !== $withCanonical;
+        }
+        $identityChanged = $updated !== $raw;
+        $imageReferencesChanged = 0;
+        if (($_POST['copiedArticle'] ?? '') === '1' && $flagLang === $lang && $flagTarget === $fileName) {
+            $withCover = repair_article_cover_metadata($updated, $fileName, $sourceName, dirname($full), $imageReferencesChanged);
+            if ($withCover === null) {
+                echo json_encode(['ok' => false, 'error' => 'Referințele imaginii nu au putut fi verificate.'], JSON_UNESCAPED_UNICODE);
+                exit;
+            }
+            $updated = $withCover;
         }
         $changed = $updated !== $raw;
         if ($changed) {
@@ -2058,7 +2127,9 @@ if (isset($_GET['action'])) {
             }
         }
         echo json_encode(['ok' => true, 'changed' => $changed, 'file' => $relative, 'canonical' => $canonicalUrl,
-            'flagLang' => $flagLang, 'flagTarget' => $flagTarget], JSON_UNESCAPED_UNICODE);
+            'flagLang' => $flagLang, 'flagTarget' => $flagTarget, 'flagUrl' => $flagUrl, 'identityChanged' => $identityChanged,
+            'canonicalChanged' => $canonicalChanged, 'flagsChanged' => $flagsChanged,
+            'imageReferencesChanged' => $imageReferencesChanged], JSON_UNESCAPED_UNICODE);
         exit;
     }
 
@@ -7994,7 +8065,39 @@ if (isset($_GET['action'])) {
             return 'https://neculaifantanaru.com' + prefix + (filename.toLowerCase() === 'index.html' ? '' : filename);
         }
 
-        function repairCopiedArticleIdentity(source, filePath) {
+        function repairCopiedArticleCoverMetadata(html, fileName, oldName, checkAlreadyRepaired) {
+            if (fileName.toLowerCase() === 'index.html' || !/<!--\s*ARTICOL START\s*-->/i.test(html)) return html;
+            const newSlug = fileName.replace(/\.html?$/i, '');
+            if (!/\.html?$/i.test(oldName)) return html;
+            const oldSlug = oldName.replace(/\.html?$/i, '');
+            const sameSlug = oldSlug.toLowerCase() === newSlug.toLowerCase();
+            return html.replace(/(<head\b[^>]*>)([\s\S]*?)(<\/head\s*>)/i, (all, start, head, end) => {
+                return start + head.replace(/<!--[\s\S]*?-->|<(script|style)\b[^>]*>[\s\S]*?<\/\1\s*>|<(link|meta)\b(?:[^"'<>]|"[^"]*"|'[^']*')*>/gi, (tag, rawText, type) => {
+                    if (!type) return tag;
+                    const attrs = new Map();
+                    const tagAttrs = tag.slice(type.length + 1, -1);
+                    for (const attr of tagAttrs.matchAll(/\s+([^\s=/>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/g)) {
+                        attrs.set(attr[1].toLowerCase(), attr);
+                    }
+                    const valueOf = name => {
+                        const attr = attrs.get(name);
+                        return attr && (attr[2] ?? attr[3] ?? attr[4]);
+                    };
+                    const isLink = type.toLowerCase() === 'link';
+                    if (isLink ? !valueOf('rel')?.toLowerCase().split(/\s+/).includes('image_src')
+                        : valueOf('itemprop')?.toLowerCase() !== 'image' && valueOf('property')?.toLowerCase() !== 'og:image') return tag;
+                    const attr = attrs.get(isLink ? 'href' : 'content');
+                    const value = valueOf(isLink ? 'href' : 'content');
+                    const url = /^((?:(?:https?:)?\/\/(?:www\.)?neculaifantanaru\.com)?\/images\/)([a-z0-9._-]+)(_image\.jpg(?:[?#].*)?)$/i.exec(value ?? '');
+                    if (!url || url[2] === newSlug) return tag;
+                    if (!(sameSlug && checkAlreadyRepaired) && url[2].toLowerCase() !== oldSlug.toLowerCase()) return tag;
+                    const valueEnd = type.length + 1 + attr.index + attr[0].length - (attr[4] === undefined ? 1 : 0);
+                    return tag.slice(0, valueEnd - value.length) + url[1] + newSlug + url[3] + tag.slice(valueEnd);
+                }) + end;
+            });
+        }
+
+        function repairCopiedArticleIdentity(source, filePath, checkAlreadyRepaired = false) {
             const site = /\/Principal\/(ro|en)\/([^/]+\.html?)$/i.exec(String(filePath || '').replace(/\\/g, '/'));
             if (!site) return { html: source, changed: false, message: '' };
             const lang = site[1].toLowerCase();
@@ -8039,12 +8142,16 @@ if (isset($_GET['action'])) {
             const beforeExtensionFix = html;
             html = html.replace(/\.html(?:\.html)+/gi, '.html');
             const extensionFixed = html !== beforeExtensionFix;
+            const beforeCoverFix = html;
+            html = repairCopiedArticleCoverMetadata(html, fileName, oldName, checkAlreadyRepaired);
+            const coverChanged = html !== beforeCoverFix;
             const changed = html !== source;
             const items = [];
             if (replacedSlug) items.push('slugul vechi a fost inlocuit cu ' + fileName + ' peste tot (canonical si FLAGS incluse)');
             if (canonicalChanged) items.push('canonicalul a fost aliniat la numele fisierului');
             if (selfFlagChanged) items.push('steagul ' + lang.toUpperCase() + ' a fost aliniat la numele fisierului');
             if (extensionFixed) items.push('extensiile .html.html au fost corectate');
+            if (coverChanged) items.push('referințele imaginii au fost aliniate la numele fișierului');
             return { html, changed, message: changed ? 'Identitate sincronizata automat: ' + items.join('; ') + '. Salveaza cu Ctrl+S.' : '' };
         }
 
@@ -8528,6 +8635,10 @@ if (isset($_GET['action'])) {
             return true;
         }
 
+        function dateDuplicateReferenceLabel(file, isTarget) {
+            return !isTarget && file.date ? 'Data actuală · ' + file.date.replace(/^On\s+/i, '') : '';
+        }
+
         // Toate dublurile ca text simplu (butonul Copy), ex. pentru un .txt
         function dateDuplicatesAsText(sections) {
             const lines = [];
@@ -8538,8 +8649,11 @@ if (isset($_GET['action'])) {
                     lines.push(g.title || (String(g.files[0].date || '').replace(/^On\s+/i, '') + ' — ' + g.files.length + ' articole'));
                     g.files.forEach(f => {
                         const extra = f.info !== undefined ? f.info : (f.catName ? 'categoria: ' + f.catName : '');
-                        const mark = g.target && dateDupNormPath(g.target) === dateDupNormPath(f.file) ? '   <- aici se schimba data' : '';
+                        const isTarget = g.target && dateDupNormPath(g.target) === dateDupNormPath(f.file);
+                        const mark = isTarget ? '   <- aici se schimba data' : '';
                         lines.push('   ' + f.file.replace(/\\/g, '/') + (extra ? '   (' + extra + ')' : '') + mark);
+                        const referenceDate = dateDuplicateReferenceLabel(f, isTarget);
+                        if (referenceDate) lines.push('      ' + referenceDate);
                     });
                     if (g.alts.length) lines.push('   Date libere apropiate: ' + g.alts.join('  |  '));
                     lines.push('');
@@ -8705,14 +8819,26 @@ if (isset($_GET['action'])) {
                             e.preventDefault();
                             openFile(f.file);
                         };
-                        row.appendChild(link);
+                        const isTarget = g.target && dateDupNormPath(g.target) === dateDupNormPath(f.file);
+                        const referenceDate = dateDuplicateReferenceLabel(f, isTarget);
+                        if (referenceDate) {
+                            const article = document.createElement('div');
+                            article.style.cssText = 'min-width:0;overflow-wrap:anywhere';
+                            const date = document.createElement('span');
+                            date.style.cssText = 'display:block;color:#cbd5e1;font-size:13px';
+                            date.textContent = referenceDate;
+                            article.append(link, date);
+                            row.appendChild(article);
+                        } else {
+                            row.appendChild(link);
+                        }
                         const info = document.createElement('span');
                         info.style.cssText = 'color:#9ca3af;font-size:13px';
                         info.textContent = f.info !== undefined ? f.info
                             : (f.current ? '(articolul deschis acum) ' : '') + (f.catName ? 'categoria: ' + f.catName : '');
                         row.appendChild(info);
                         // Articolul la care se schimbă data (cel mai nou / cel deschis): marcat distinct
-                        if (g.target && dateDupNormPath(g.target) === dateDupNormPath(f.file)) {
+                        if (isTarget) {
                             row.style.cssText += ';background:rgba(250,204,21,.12);border:1px dashed #facc15;border-radius:6px;padding:3px 8px;margin:2px -8px';
                             const badge = document.createElement('span');
                             badge.textContent = '✎ aici se schimbă data';
@@ -8953,50 +9079,77 @@ if (isset($_GET['action'])) {
             const response = await fetch('?action=articleIdentityCandidates', { cache: 'no-store' });
             const scan = await response.json();
             if (!response.ok || !scan.ok) throw new Error(scan.error || ('HTTP ' + response.status));
-            let repaired = 0;
-            const repairedFiles = [];
+            const repairs = [];
             for (const candidate of (scan.candidates || [])) {
                 const openTab = findTabByPath('e:/Carte/BB/17 - Site Leadership/Principal/' + candidate.file);
                 if (openTab && openTab.isDirty) continue;
-                const body = new URLSearchParams({ file: candidate.file, flagLang: candidate.lang, flagTarget: candidate.name });
-                const fixResponse = await fetch('?action=repairArticleIdentity', { method: 'POST', body });
-                const result = await fixResponse.json();
-                if (!fixResponse.ok || !result.ok) {
-                    console.warn('Nu s-a putut repara identitatea articolului ' + candidate.file + ': ' + (result.error || fixResponse.status));
-                    continue;
+                try {
+                    const body = new URLSearchParams({ file: candidate.file, flagLang: candidate.lang, flagTarget: candidate.name, copiedArticle: '1' });
+                    const fixResponse = await fetch('?action=repairArticleIdentity', { method: 'POST', body });
+                    const result = await fixResponse.json();
+                    if (!fixResponse.ok || !result.ok) throw new Error(result.error || ('HTTP ' + fixResponse.status));
+                    if (result.changed) repairs.push(result);
+                } catch (error) {
+                    console.warn('Nu s-a putut repara identitatea articolului ' + candidate.file + ': ' + error.message);
                 }
-                if (result.changed) { repaired++; repairedFiles.push(candidate.file.toLowerCase()); }
             }
-            return { count: repaired, files: repairedFiles };
+            return repairs;
         }
 
-        const newArticleNoticeFiles = new Set();
+        const pendingArticleIdentityNotices = new Map();
 
-        function queueNewArticleIdentityNotice(files) {
-            for (const file of files) newArticleNoticeFiles.add(file);
+        function articleIdentityChangeLines(repair) {
+            const lines = [];
+            if (repair.canonicalChanged) lines.push('Canonical → ' + repair.canonical);
+            if (repair.flagsChanged) lines.push('FLAGS (' + repair.flagLang.toUpperCase() + ') → ' + repair.flagUrl);
+            if (repair.imageReferencesChanged) {
+                const image = repair.file.split('/').pop().replace(/\.html?$/i, '') + '_image.jpg';
+                const count = repair.imageReferencesChanged;
+                lines.push('Imagine de copertă · ' + (count === 1 ? '1 link actualizat' : count + ' linkuri actualizate') + ' → ' + image);
+            }
+            if (repair.identityChanged && !repair.canonicalChanged && !repair.flagsChanged) lines.push('Alte referințe HTML au fost actualizate.');
+            return lines;
+        }
+
+        function queueNewArticleIdentityNotice(repairs) {
+            for (const repair of repairs) {
+                const lines = articleIdentityChangeLines(repair);
+                if (!lines.length) continue;
+                const current = pendingArticleIdentityNotices.get(repair.file) || new Set();
+                for (const line of lines) current.add(line);
+                pendingArticleIdentityNotices.set(repair.file, current);
+            }
+            if (!pendingArticleIdentityNotices.size) return;
             queueAutomaticNotice('new-article', () => {
-                const names = [...newArticleNoticeFiles].map(file => shortName(file));
-                newArticleNoticeFiles.clear();
-                if (names.length) return showNewArticleIdentityNotice(names);
+                const changes = [...pendingArticleIdentityNotices];
+                pendingArticleIdentityNotices.clear();
+                if (changes.length) return showNewArticleIdentityNotice(changes);
             });
         }
 
-        function showNewArticleIdentityNotice(names) {
+        function showNewArticleIdentityNotice(changes) {
             const dialog = document.createElement('dialog');
             dialog.id = 'newArticleIdentityNotice';
             dialog.style.cssText = 'width:min(560px,calc(100vw - 32px));border:1px solid #4b6b91;border-radius:14px;padding:0;background:#202532;color:#f1f5f9;box-shadow:0 20px 60px #0009;font:16px/1.55 system-ui';
             const heading = document.createElement('h2');
-            heading.textContent = names.length === 1 ? 'Articol nou găsit' : 'Articole noi găsite';
+            heading.textContent = changes.length === 1 ? 'Identitatea articolului a fost actualizată' : 'Identitatea articolelor a fost actualizată';
             heading.style.cssText = 'margin:0;padding:18px 22px;border-bottom:1px solid #374151;font-size:19px';
             const body = document.createElement('div');
-            body.style.cssText = 'padding:20px 22px;color:#e5e7eb';
-            const message = document.createElement('p');
-            message.style.margin = '0';
-            message.textContent = (names.length === 1
-                ? 'Articolul nou „' + names[0] + '” a fost găsit'
-                : 'Articolele noi „' + names.join('”, „') + '” au fost găsite')
-                + ' și s-au făcut înlocuirile pentru canonical și flags.';
-            body.appendChild(message);
+            body.style.cssText = 'padding:20px 22px;color:#e5e7eb;max-height:55vh;overflow:auto;overflow-wrap:anywhere;display:grid;gap:14px';
+            for (const [file, lines] of changes) {
+                const group = document.createElement('div');
+                const name = document.createElement('strong');
+                name.textContent = file;
+                const list = document.createElement('ul');
+                list.style.cssText = 'margin:6px 0 0;padding-left:22px';
+                for (const line of lines) {
+                    const item = document.createElement('li');
+                    item.textContent = line;
+                    list.appendChild(item);
+                }
+                group.append(name, list);
+                body.appendChild(group);
+            }
             const actions = document.createElement('div');
             actions.style.cssText = 'display:flex;justify-content:flex-end;gap:10px;padding:0 22px 18px';
             const finish = () => { dialog.close(); dialog.remove(); };
@@ -9132,18 +9285,19 @@ if (isset($_GET['action'])) {
         }
 
         async function runStartupArticleWorkflow() {
-            let scanResult = { count: 0, files: [] };
-            try { scanResult = await scanAndRepairNewArticleIdentities(); }
+            let repairs = [];
+            try { repairs = await scanAndRepairNewArticleIdentities(); }
             catch (error) { console.error('Verificarea initiala a identitatii articolelor a esuat:', error); }
-            if (scanResult.count) {
-                registerPendingRoTranslations(scanResult.files);
-                queueNewArticleIdentityNotice(scanResult.files);
+            const files = repairs.map(repair => repair.file.toLowerCase());
+            if (files.length) {
+                registerPendingRoTranslations(files);
+                queueNewArticleIdentityNotice(repairs);
             }
             const now = Date.now();
-            const dateDelay = scanResult.count ? 30000 : 0;
+            const dateDelay = files.length ? 30000 : 0;
             const flow = window.newArticleIdentityWorkflow = {
                 filePath: null,
-                newFiles: scanResult.files,
+                newFiles: files,
                 pairCheckAt: now + dateDelay + 60000
             };
             flow.pairTimer = setTimeout(async () => {
@@ -10819,28 +10973,30 @@ if (isset($_GET['action'])) {
             const fileName = match[2];
             const relative = lang + '/' + fileName;
             try {
-                const fix = repairCopiedArticleIdentity(source, path);
+                const fix = repairCopiedArticleIdentity(source, path, true);
                 if (!fix.changed) return { content: source, repaired: false };
-                // Caută un corespondent numai când canonicalul sau steagul propriu trebuie reparat.
+                // Caută un corespondent doar când există o referință care ar putea fi moștenită.
                 const checkResponse = await fetch('?action=articleFlagCounterpartCheck&file=' + encodeURIComponent(relative), { cache: 'no-store' });
                 const counterpart = await checkResponse.json();
                 if (!checkResponse.ok || !counterpart.ok || counterpart.hasCounterpart) return { content: source, repaired: false };
-                const body = new URLSearchParams({ file: relative, flagLang: lang, flagTarget: fileName });
+                const body = new URLSearchParams({ file: relative, flagLang: lang, flagTarget: fileName, copiedArticle: '1' });
                 const repairResponse = await fetch('?action=repairArticleIdentity', { method: 'POST', body });
                 const result = await repairResponse.json();
                 if (!repairResponse.ok || !result.ok) throw new Error(result.error || ('HTTP ' + repairResponse.status));
+                if (result.changed) queueNewArticleIdentityNotice([result]);
                 const freshResponse = await fetch('?action=load&withPreview=1&file=' + encodeURIComponent(path), { cache: 'no-store' });
                 const fresh = await freshResponse.json();
                 if (!freshResponse.ok || !fresh.ok) throw new Error(fresh.error || 'Fisierul reparat nu a putut fi reincarcat.');
-                const now = Date.now();
-                window.newArticleIdentityWorkflow = { filePath: fresh.file || path, newFiles: [relative.toLowerCase()], pairCheckAt: now + 90000 };
-                if (lang === 'ro') {
-                    registerPendingRoTranslations([relative]);
-                    schedulePendingRoTranslationReview();
+                if (result.identityChanged) {
+                    window.newArticleIdentityWorkflow = { filePath: fresh.file || path, newFiles: [relative.toLowerCase()], pairCheckAt: Date.now() + 90000 };
+                    if (lang === 'ro') {
+                        registerPendingRoTranslations([relative]);
+                        schedulePendingRoTranslationReview();
+                    }
+                    closeDateDuplicatesDialog('all');
                 }
-                closeDateDuplicatesDialog('all');
-                queueNewArticleIdentityNotice([relative]);
-                return { content: fresh.content, preview: fresh.preview, repaired: true, message: 'Canonicalul si steagul propriu au fost inlocuite automat.' };
+                const message = articleIdentityChangeLines(result).join(' · ');
+                return { content: fresh.content, preview: fresh.preview, repaired: true, message };
             } catch (error) {
                 console.error('Verificarea identitatii articolului nou:', error);
                 return { content: source, repaired: false };
