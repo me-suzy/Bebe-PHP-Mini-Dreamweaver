@@ -2,6 +2,7 @@
 No translation, no index expansion, no deletion of existing entries.
 """
 import argparse
+from dataclasses import dataclass
 import datetime as dt
 import hashlib
 import json
@@ -28,6 +29,22 @@ FLAG_SECTION_RE = re.compile(r'<!--\s*FLAGS_1\s*-->(.*?)<!--\s*FLAGS\s*-->', re.
 _FLAGS_CACHE = {}
 
 
+def flag_filename(url, lang):
+    """Resolve a site's flag URL to the corresponding local HTML filename."""
+    if url.hostname not in ('neculaifantanaru.com', 'www.neculaifantanaru.com'):
+        return None
+    home_paths = ('/en', '/en/') if lang == 'en' else ('', '/')
+    if url.path in home_paths:
+        return 'index.html'
+    pattern = r'^/en/([^/]+\.html)$' if lang == 'en' else r'^/([^/]+\.html)$'
+    match = re.match(pattern, url.path, re.I)
+    if match:
+        name = unquote(match[1])
+        if '/' not in name and '\\' not in name:
+            return name
+    return None
+
+
 def flags(text):
     """Linkurile ro/en din FLAGS. Varianta rapida (regex), cu acelasi rezultat ca flags_bs4."""
     section = FLAG_SECTION_RE.search(text)
@@ -44,13 +61,9 @@ def flags(text):
             continue
         for lang in ('ro', 'en'):
             if re.search(r'flag_lang_' + lang + r'\.', src[1], re.I):
-                url = urlsplit(html_unescape(href[1]))
-                pattern = r'^/en/([^/]+\.html)$' if lang == 'en' else r'^/([^/]+\.html)$'
-                match = re.match(pattern, url.path, re.I)
-                if url.hostname in ('neculaifantanaru.com', 'www.neculaifantanaru.com') and match:
-                    name = unquote(match[1])
-                    if '/' not in name and '\\' not in name:
-                        result[lang] = name
+                name = flag_filename(urlsplit(html_unescape(href[1])), lang)
+                if name is not None:
+                    result[lang] = name
     _FLAGS_CACHE[key] = dict(result)
     return result
 
@@ -67,14 +80,9 @@ def flags_bs4(text):
             continue
         for lang in ('ro', 'en'):
             if re.search(r'flag_lang_' + lang + r'\.', img.get('src', ''), re.I):
-                from urllib.parse import urlsplit, unquote
-                url = urlsplit(link['href'])
-                pattern = r'^/en/([^/]+\.html)$' if lang == 'en' else r'^/([^/]+\.html)$'
-                match = re.match(pattern, url.path, re.I)
-                if url.hostname in ('neculaifantanaru.com', 'www.neculaifantanaru.com') and match:
-                    name = unquote(match[1])
-                    if '/' not in name and '\\' not in name:
-                        result[lang] = name
+                name = flag_filename(urlsplit(link['href']), lang)
+                if name is not None:
+                    result[lang] = name
     return result
 
 
@@ -150,25 +158,37 @@ def date_cell(text):
     return None
 
 
-def article_category(name, text):
-    cell = date_cell(text)
-    if not cell:
-        return None
-    for href in re.findall(r'<a\b[^>]*href\s*=\s*["\']([^"\']+)', cell[2], re.I):
+def article_category(name, cell_html):
+    for href in re.findall(r'<a\b[^>]*href\s*=\s*["\']([^"\']+)', cell_html, re.I):
         if base_name(href).endswith('.html') and base_name(href) != name.lower():
             return base_name(href)
     return None
 
 
-def scan_language(folder):
-    """Intoarce (articole, categorii, listate): articole/categorii nume -> (path, text); listate nume articol -> {categorii}."""
+@dataclass(slots=True)
+class CategoryArticle:
+    path: Path
+    flags: dict[str, str]
+    category: str | None
+    date_html: str
+    digest: bytes
+
+
+def scan_language(folder, *, category_only):
+    """Index article metadata and retain full HTML only for category pages."""
     articles, categories, listed = {}, {}, {}
     for path in sorted(folder.glob('*.html')):
         if path.name.lower() == 'index.html':
             continue
-        text = read(path)
+        raw = path.read_bytes()
+        text = raw.decode('utf-8', errors='surrogateescape')
         if H1_RE.search(text):
-            articles[path.name] = (path, text)
+            cell = date_cell(text)
+            cell_html = cell[2] if cell else ''
+            articles[path.name] = CategoryArticle(
+                path, flags(text), article_category(path.name, cell_html),
+                '' if category_only else cell_html, hashlib.sha256(raw).digest(),
+            )
         elif CATEGORY_START in text:
             start = text.index(CATEGORY_START)
             end = text.find(CATEGORY_END, start)
@@ -345,6 +365,13 @@ class Store:
             self.files[path] = [original, original.decode('utf-8', errors='surrogateescape')]
         return self.files[path][1]
 
+    def article_text(self, article):
+        text = self.get(article.path)
+        original = self.files[article.path][0]
+        if hashlib.sha256(original).digest() != article.digest:
+            return None
+        return text
+
     def set(self, path, text):
         self.get(path)
         self.files[path][1] = text
@@ -365,8 +392,8 @@ def audit_categories(dry_run, excluded, apply_ids=(), category_only=False):
     """Fiecare articol RO/EN trebuie sa fie intr-o singura categorie, cea corecta.
     RO e sursa de adevar: categoria EN este corespondentul (din FLAGS) al categoriei RO a articolului.
     Recuperari sigure se fac automat; restul devin propuneri care se aplica doar dupa OK."""
-    scanned = {lang: scan_language(BASE / lang) for lang in ('ro', 'en')}
-    pairs = {lang: {n: flags(t) for n, (_, t) in scanned[lang][0].items()} for lang in scanned}
+    scanned = {lang: scan_language(BASE / lang, category_only=category_only) for lang in ('ro', 'en')}
+    pairs = {lang: {name: article.flags for name, article in scanned[lang][0].items()} for lang in scanned}
     cat_flags = {lang: {n: flags(t) for n, (_, t) in scanned[lang][1].items()} for lang in scanned}
     store, touched, issues, proposals = Store(), {}, [], []
     now = dt.datetime.now().timestamp()
@@ -384,15 +411,25 @@ def audit_categories(dry_run, excluded, apply_ids=(), category_only=False):
     def note(path, name):
         touched.setdefault(path, []).append(name)
 
+    def current_article_text(article):
+        text = store.article_text(article)
+        if text is None:
+            issues.append(f'{article.path.parent.name}/{article.path.name}: fișier modificat în timpul verificării. Reîncercare la următoarea rulare.')
+        return text
+
     recovered_ro = set()
     articles, categories, listed = scanned['ro']
-    for name, (path, text) in articles.items():
+    for name, article in articles.items():
+        path = article.path
         where = sorted(listed.get(name.lower(), ()))
-        category = article_category(name, text)
+        category = article.category
         if where and category in categories and where != [category]:
             # RO e sursa de adevar: categoria din linia cu data a articolului decide unde trebuie sa fie blocul
             proposal_id = f'ro/{name}->{category}'
             if proposal_id in apply_ids and not busy(path) and not any(busy(categories[c][0]) for c in set(where) | {category}):
+                text = current_article_text(article)
+                if text is None:
+                    continue
                 for old in where:
                     if old != category:
                         old_path = categories[old][0]
@@ -429,6 +466,9 @@ def audit_categories(dry_run, excluded, apply_ids=(), category_only=False):
         if busy(categories[category][0]):
             issues.append(f'Recuperare amânată: ro/{category} are modificări nesalvate în editor')
             continue
+        text = current_article_text(article)
+        if text is None:
+            continue
         block, date = build_block(name, text)
         if block is None:
             issues.append(f'ro/{name}: lipsește din categoria {category}, dar nu pot recupera blocul — {date}')
@@ -439,7 +479,8 @@ def audit_categories(dry_run, excluded, apply_ids=(), category_only=False):
         recovered_ro.add(name)
 
     articles, categories, listed = scanned['en']
-    for name, (path, text) in articles.items():
+    for name, article in articles.items():
+        path = article.path
         where = sorted(listed.get(name.lower(), ()))
         if len(where) > 1:
             issues.append(f'en/{name}: apare în {len(where)} categorii ({", ".join(where)}); un articol poate fi doar într-una singură')
@@ -448,8 +489,8 @@ def audit_categories(dry_run, excluded, apply_ids=(), category_only=False):
             if not where:
                 issues.append(f'en/{name}: nu este în nicio categorie și nu are corespondent RO valid în FLAGS')
             continue
-        ro_text = scanned['ro'][0][twin][1]
-        ro_category = article_category(twin, ro_text)
+        ro_article = scanned['ro'][0][twin]
+        ro_category = ro_article.category
         if ro_category not in scanned['ro'][1]:
             continue
         en_category = cat_flags['ro'].get(ro_category, {}).get('en')
@@ -457,15 +498,14 @@ def audit_categories(dry_run, excluded, apply_ids=(), category_only=False):
             issues.append(f'ro/{ro_category}: FLAGS EN nu duce la o categorie existentă în en/ ({en_category or "lipsă"})')
             continue
         ro_listed = bool(scanned['ro'][2].get(twin.lower())) or twin in recovered_ro
-        current = article_category(name, text)
+        current = article.category
         # Data: RO e sursa de adevar. Daca difera, la OK se ia data din articolul RO, scrisa in engleza.
-        en_cell = ro_date = new_date_text = None
+        ro_date = new_date_text = None
         if not category_only:
-            en_cell, ro_cell = date_cell(text), date_cell(ro_text)
-            en_date = block_date(en_cell[2]) if en_cell else None
-            ro_date = block_date(ro_cell[2]) if ro_cell else None
+            en_date = block_date(article.date_html)
+            ro_date = block_date(ro_article.date_html)
             if en_date and ro_date and en_date != ro_date:
-                new_date_text = en_date_text(ro_cell[2])
+                new_date_text = en_date_text(ro_article.date_html)
         if where == [en_category] and current == en_category and not new_date_text:
             continue
         if not where and not ro_listed:
@@ -491,7 +531,8 @@ def audit_categories(dry_run, excluded, apply_ids=(), category_only=False):
                 message = f'en/{name} (corespondent RO: ro/{twin}) este în categoria corectă, en/{en_category}.' + date_note
             # Detalii pentru fereastra editorului: ce e greșit (roșu) și ce va fi pus (verde), luat din RO.
             kind = ('categorie+data' if new_date_text else 'categorie') if wrong_place else 'data'
-            en_date_now = DATE_TEXT_RE.search(en_cell[2])[0] if en_cell and DATE_TEXT_RE.search(en_cell[2]) else ''
+            date_match = DATE_TEXT_RE.search(article.date_html)
+            en_date_now = date_match[0] if date_match else ''
             proposals.append({'id': proposal_id, 'lang': 'en', 'article': name, 'category': en_category, 'message': message,
                               'kind': kind, 'ro_article': twin, 'ro_category': ro_category,
                               'category_line': current or '', 'category_listed': list(where), 'category_correct': en_category,
@@ -501,6 +542,9 @@ def audit_categories(dry_run, excluded, apply_ids=(), category_only=False):
             issues.append(f'Corectare amânată: en/{name} sau categoria lui are modificări nesalvate în editor')
             continue
         if not automatic or now - path.stat().st_mtime >= GRACE_SECONDS:
+            text = current_article_text(article)
+            if text is None:
+                continue
             new_text = text
             if current != en_category:
                 new_text = retarget_category(name, new_text, anchor or f'<a href="https://neculaifantanaru.com/en/{en_category}" class="external" rel="category tag">{en_category}</a>')
@@ -614,7 +658,7 @@ def sync(dry_run=False, excluded=(), apply_ids=(), category_only=False):
             if canonical_issue:
                 issues.append(canonical_issue)
             pair = flags(text)
-            if pair:
+            if pair or path.name == 'index.html':
                 maps[lang][path.name] = pair
             if lang == 'ro' and '<!-- ARTICOL CATEGORIE START -->' in text and path.name != 'index.html':
                 categories[path.name] = pair
@@ -684,7 +728,8 @@ def sync(dry_run=False, excluded=(), apply_ids=(), category_only=False):
         changes.extend(recovered)
         issues.extend(recover_issues)
     except Exception as error:
-        issues.append(f'Verificarea categoriilor a eșuat: {error}')
+        detail = str(error) or type(error).__name__
+        issues.append(f'Verificarea categoriilor a eșuat: {detail}')
     return {'ok': True, 'time': dt.datetime.now().isoformat(), 'dry_run': dry_run,
             'checked': {k: len(v) for k, v in maps.items()}, 'changes': changes, 'issues': sorted(set(issues)), 'proposals': proposals}
 

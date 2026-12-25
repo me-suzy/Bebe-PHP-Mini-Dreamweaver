@@ -4641,6 +4641,7 @@ if (isset($_GET['action'])) {
         let designSnapshotTimer = null;
         let designCleanCode = null; // exact editor code when design undo stack was initialized
         let designCleanBodyHtml = null; // initial browser-serialized body innerHTML for dirty comparison
+        let designCodeMirrorHtml = null; // body-ul din Design care corespunde codului de acum din editor
 
         // ===== MULTI-TAB SYSTEM =====
         let tabs = [];
@@ -9266,11 +9267,31 @@ if (isset($_GET['action'])) {
             let result;
             try {
                 result = await response.json();
-            } catch (_) {
+            } catch (error) {
+                if (!(error instanceof SyntaxError)) throw error;
                 throw new Error(failure + ' Serverul a trimis un răspuns nevalid (HTTP ' + response.status + ').');
             }
             if (!response.ok || !result?.ok) throw new Error(result?.error || failure);
             return result;
+        }
+
+        async function fetchHtmlInvisibleScanBatch(after) {
+            const query = new URLSearchParams({ action: 'scanHtmlLineEndings', after });
+            const retryDelays = [0, 1500, 4000, 8000];
+            for (const delay of retryDelays) {
+                if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+                try {
+                    const response = await fetch('?' + query, {
+                        cache: 'no-store',
+                        signal: AbortSignal.timeout(45000)
+                    });
+                    if ([502, 503, 504].includes(response.status)) continue;
+                    return await readHtmlInvisibleResult(response, 'Scanarea fișierelor HTML a eșuat.');
+                } catch (error) {
+                    if (!(error instanceof TypeError) && error.name !== 'TimeoutError' && error.name !== 'AbortError') throw error;
+                }
+            }
+            throw new Error('Conexiunea cu serverul local s-a întrerupt și nu a putut fi restabilită pentru acest lot. Verifică dacă Apache rulează în XAMPP.');
         }
 
         async function runHtmlInvisibleCharacterCheck() {
@@ -9279,9 +9300,7 @@ if (isset($_GET['action'])) {
             let after = '';
             try {
                 do {
-                    const query = new URLSearchParams({ action: 'scanHtmlLineEndings', after });
-                    const response = await fetch('?' + query, { cache: 'no-store' });
-                    const batch = await readHtmlInvisibleResult(response, 'Scanarea fișierelor HTML a eșuat.');
+                    const batch = await fetchHtmlInvisibleScanBatch(after);
                     Object.assign(files, batch.files);
                     for (const issue of batch.errors) errors.set(issue.file, issue);
                     if (batch.next && batch.next === after) throw new Error('Scanarea nu a putut continua la următorul lot.');
@@ -11210,6 +11229,8 @@ if (isset($_GET['action'])) {
                 designUndoStack = [];
                 designRedoStack = [];
                 lastDesignSnapshot = null;
+                designCleanBodyHtml = null;
+                designCleanCode = null;
                 markTabDirtyAfterAiCleanup(tab, aiFixedOpen);
                 cleanParagraphSpacingOnOpen(tab, data.file);
                 updatePreview();
@@ -11236,11 +11257,41 @@ if (isset($_GET['action'])) {
             }
         }
 
-        async function saveFile() {
-            let tab = editorTab();
+        function saveFile() {
+            const tab = editorTab();
+            if (tab?.saving && tab.filePath && !isTemplatePath(tab.filePath)) return queueSaveAfterCurrent(tab);
+            const run = saveTab(tab);
+            const savedTab = tab || editorTab();
+            if (savedTab?.saving) savedTab.savePromise = run;
+            return run;
+        }
+
+        // Save apăsat cât timp o salvare a aceluiași tab încă lucrează: se reia imediat după ea,
+        // chiar dacă între timp s-a trecut pe alt tab.
+        function queueSaveAfterCurrent(tab) {
+            if (!tab.queuedSave) {
+                toast('Salvarea anterioară încă lucrează. Salvez din nou imediat după ea.');
+                tab.queuedSave = tab.savePromise.then(async () => {
+                    tab.queuedSave = null;
+                    if (!tabs.includes(tab)) return false;
+                    if (tab === editorTab()) {
+                        flushPendingDesignSync(true);
+                        tab.editorContent = editor.getValue();
+                    }
+                    const lines = html => html.replace(/\r\n?/g, '\n');
+                    if (lines(tab.editorContent) === lines(tab.originalContent)) return true;
+                    tab.savePromise = saveTab(tab);
+                    return tab.savePromise;
+                });
+            }
+            return tab.queuedSave;
+        }
+
+        async function saveTab(tab) {
+            const inEditor = !tab || tab === editorTab();
             if (!editor || (!tab && (activeTabId !== null || currentFile))) return false;
-            if (tab && (tab.saving || tab.filePath !== currentFile)) return false;
-            flushPendingDesignSync(true);
+            if (tab && (tab.saving || (inEditor && tab.filePath !== currentFile))) return false;
+            if (inEditor) flushPendingDesignSync(true);
             if (!tab) {
                 const doc = ownedDesignDocument();
                 tab = createTabState({ editorContent: editor.getValue(), viewMode, lastPreviewHadBody });
@@ -11251,7 +11302,7 @@ if (isset($_GET['action'])) {
                 renderTabs();
             }
             const originalPath = tab.filePath;
-            const rawContent = editor.getValue();
+            const rawContent = inEditor ? editor.getValue() : tab.editorContent;
             const wasTemplate = isTemplatePath(originalPath);
             const isFromTab = () => editorTab() === tab && currentFile === originalPath;
             let savePath = originalPath;
@@ -11339,6 +11390,12 @@ if (isset($_GET['action'])) {
                         }
                         isDirty = changedDuringSave;
                         if (!changedDuringSave) {
+                            // Text scris în Code chiar înainte de Save: Design nu l-a primit încă.
+                            if (previewDebounceTimer && ownedDesignDocument()?.body) {
+                                clearTimeout(previewDebounceTimer);
+                                previewDebounceTimer = null;
+                                applyCodeToDesignPanel();
+                            }
                             lastDesignSnapshot = getDesignBodyHtml();
                             designCleanBodyHtml = lastDesignSnapshot;
                             designCleanCode = contentToSave;
@@ -12376,7 +12433,10 @@ if (isset($_GET['action'])) {
             // tab-ul ca dirty fără edit real — steaua falsă la schimb de tab / flush).
             if (!isApplyingUndoRedo && designCleanBodyHtml !== null) {
                 var _pristine = getDesignBodyHtml();
-                if (_pristine !== null && _pristine === designCleanBodyHtml) {
+                // Design poate reveni la forma inițială (text adăugat, apoi șters) după ce codul a
+                // preluat forma dintre timp: atunci trebuie sincronizat, altfel Save scrie textul șters.
+                if (_pristine !== null && _pristine === designCleanBodyHtml &&
+                    (designCodeMirrorHtml === null || designCodeMirrorHtml === _pristine)) {
                     return;
                 }
             }
@@ -12438,12 +12498,14 @@ if (isset($_GET['action'])) {
             const newBody = '<body' + bodyMatch[1] + '>' + rawInner + '</body>';
             // Only update code if the body actually changed (avoids false dirty on select/copy)
             if (newBody === bodyMatch[0]) {
+                designCodeMirrorHtml = getDesignBodyHtml();
                 // Re-apply CROP highlight (we cleared it above for clean reading)
                 if (cropHighlightActive) highlightSasaInDesign('crop');
                 return;
             }
             var candidateFull = full.slice(0, bodyMatch.index) + newBody + full.slice(bodyMatch.index + bodyMatch[0].length);
             if (normalizeHtmlForSyncCompare(candidateFull) === normalizeHtmlForSyncCompare(full)) {
+                designCodeMirrorHtml = getDesignBodyHtml();
                 if (cropHighlightActive) highlightSasaInDesign('crop');
                 return;
             }
@@ -12452,6 +12514,7 @@ if (isset($_GET['action'])) {
             const to = editor.posFromIndex(bodyMatch.index + bodyMatch[0].length);
             editor.replaceRange(newBody, from, to);
             isSyncFromDesign = false;
+            designCodeMirrorHtml = getDesignBodyHtml();
             // Recalculate dirty state by comparing to originalContent
             // (so that undoing all changes correctly clears the dirty star)
             if (activeTabId) {
@@ -12511,13 +12574,15 @@ if (isset($_GET['action'])) {
                 } catch (eHist) { _hasCodeHistory = false; }
                 if (_hasDesignHistory || _hasCodeHistory) {
                     lastDesignSnapshot = getDesignBodyHtml();
-                    designCleanBodyHtml = designCleanBodyHtml || lastDesignSnapshot;
-                    designCleanCode = designCleanCode || (editor ? editor.getValue() : null);
+                    // Tab fără modificări nesalvate: Design arată exact fișierul salvat.
+                    designCleanBodyHtml = lastDesignSnapshot;
+                    designCleanCode = editor ? editor.getValue() : null;
                 } else {
                     // Initialize the custom undo/redo stack for this freshly-loaded clean page.
                     designResetUndoStack();
                 }
             }
+            designCodeMirrorHtml = getDesignBodyHtml();
 
             // Chromium on Windows can fire a spurious 'input' event immediately after
             // a clipboard copy (Ctrl+C) on contentEditable elements, even though no
@@ -13310,6 +13375,7 @@ if (isset($_GET['action'])) {
             doc.body.innerHTML = bodyMatch[1];
             isSyncFromCode = false;
             isApplyingUndoRedo = false;
+            designCodeMirrorHtml = getDesignBodyHtml();
             // Re-apply CROP highlight if active (innerHTML rebuild destroys styles)
             if (cropHighlightActive) highlightSasaInDesign('crop');
         }
@@ -13364,7 +13430,10 @@ if (isset($_GET['action'])) {
             // Restore the exact original code (designCleanCode) instead of using
             // syncFromDesign, because the browser serializes innerHTML differently
             // from the original source, which would make the dirty check fail.
-            if (designUndoStack.length === 0 && designCleanCode !== null) {
+            // După un Save, designCleanCode e codul salvat, nu cel de la baza stivei de undo: îl
+            // punem doar dacă Design chiar arată acea formă.
+            if (designUndoStack.length === 0 && designCleanCode !== null &&
+                lastDesignSnapshot === designCleanBodyHtml) {
                 // We've undone ALL design changes — restore exact original code.
                 // Use setValue for guaranteed exact restoration (replaceRange can have
                 // subtle trailing-newline issues that prevent content from matching).
@@ -13373,6 +13442,7 @@ if (isset($_GET['action'])) {
                 editor.setValue(designCleanCode);
                 _isRestoringTab = false;
                 isSyncFromDesign = false;
+                designCodeMirrorHtml = lastDesignSnapshot;
                 recalcActiveTabDirtyFromEditor();
             } else {
                 syncFromDesign();
@@ -13510,6 +13580,7 @@ if (isset($_GET['action'])) {
             designInputDebounceTimer = null;
             isSyncFromCode = true;
             doc.body.innerHTML = m[1];
+            designCodeMirrorHtml = doc.body.innerHTML;
             win.scrollTo(scrollX, scrollY);
             if (savedCodeScroll) {
                 editor.scrollTo(savedCodeScroll.left, savedCodeScroll.top);
